@@ -1,89 +1,129 @@
-# IMAP Mail for ChatGPT
+# IMAP Mail MCP Server
 
-A Python 3.14 MCP server that lists mailboxes and searches and reads email for one IMAP account per instance. It uses standard IMAP over certificate-verified TLS. For Yahoo, configure `imap.mail.yahoo.com:993`, the full email address, and a Yahoo app password. [Yahoo IMAP settings](https://help.yahoo.com/kb/imap-settings-sln4075.html)
+A security-first, read-only Model Context Protocol (MCP) server that connects an IMAP email account to ChatGPT through an OpenAI Secure MCP Tunnel. It lists folders, searches messages, and reads message bodies and attachment metadata without exposing inbound ports, modifying mail, or changing unread status.
 
-## Run two accounts with Docker
+## How it works
 
-Run the same [Compose file](compose.yaml) as two projects. Each project starts one IMAP server and one official OpenAI tunnel client. Use a separate tunnel ID for each mailbox so you can connect and control access to each ChatGPT plugin independently.
+Each deployment runs one IMAP account as a pair of Docker containers defined in [compose.yaml](compose.yaml):
 
-Create both tunnels in [OpenAI Platform Tunnels](https://platform.openai.com/settings/organization/tunnels) and associate each with its intended ChatGPT workspace or personal context. Creating a tunnel requires **Tunnels Read + Manage**. Running the client and selecting the tunnel require **Tunnels Read + Use**. Use a restricted runtime key with access to the matching tunnel. [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+```text
+ChatGPT <---> OpenAI Tunnel <=== outbound === [ tunnel-client ]
+                                                     |
+                                            shared 127.0.0.1
+                                                     |
+IMAP Provider <--- TLS (993) --- [ imap-mcp (Streamable HTTP /mcp) ]
+```
+
+Both containers share a single loopback network namespace (`network_mode: service:imap-mcp`). `tunnel-client` connects outbound to OpenAI, and `imap-mcp` connects outbound to your IMAP provider over TLS. To connect multiple email accounts, run separate Compose projects so each mailbox has its own tunnel, container pair, and access boundary in ChatGPT.
+
+## Security design
+
+- **Zero exposed ports:** `tunnel-client` establishes an outbound connection to OpenAI, and `compose.yaml` publishes no host ports. You do not need to open firewall ports or expose an HTTP endpoint to the internet.
+- **Loopback-only binding and Host validation:** `imap-mcp` always binds to `127.0.0.1` and enforces loopback `Host` header validation (`TransportSecuritySettings`) against DNS rebinding.
+- **Hardened container runtime:** `imap-mcp` runs as a non-root user (`10001:10001`) with a read-only root filesystem (`read_only: true`), all Linux capabilities dropped (`cap_drop: [ALL]`), and `no-new-privileges:true`.
+- **Read-only IMAP over verified TLS:** Connections use certificate-verified `IMAP4_SSL`, open mailboxes with `EXAMINE`, and read with `BODY.PEEK`. The server exposes no write, delete, move, or flag-mutation tools, and unread messages stay unread.
+- **Scoped message references:** Reading a message requires the `mailbox`, `uid_validity`, and `uid` returned by search. If `UIDVALIDITY` changes, the server aborts before fetching so stale UIDs cannot read the wrong message.
+- **Input validation and prompt-injection mitigations:** Search filters and mailbox names reject control characters and escape IMAP quoted strings. HTML-to-Markdown conversion strips `<img>` tags to prevent tracking-pixel or markdown-image exfiltration, and MCP server instructions mark mailbox names and email content as untrusted data.
+- **Bounded resource usage:** Code enforces limits on query length (512 characters), search page size (1 to 100), bulk reads (up to 10 UIDs), message size (5 MiB), body length (20,000 characters), attachment metadata (100 entries), and concurrent IMAP operations (4).
+- **Redacted operational logs:** Credentials stay in runtime environment variables and are excluded from object `repr` and logs. Structured JSON logs on stderr record only trace IDs, timings, counts, and failure codes, omitting credentials, mailbox names, search terms, UIDs, email content, and raw exception text.
+
+## Available tools
+
+| Tool | Purpose |
+| --- | --- |
+| `list_mailboxes` | Lists selectable folders returned by IMAP `LIST`. |
+| `search_mail` | Searches one mailbox (default `INBOX`) by sender, recipient, subject, body/header text, flags (`UNSEEN`, `SEEN`, `ANSWERED`, `UNANSWERED`, `FLAGGED`, `UNFLAGGED`), or internal date (`since`, `before`, `on`). Returns up to 100 matching message headers, `uid_validity`, and UIDs. |
+| `get_email_by_id` | Reads headers, a plain-text or Markdown body, and attachment metadata for one message. |
+| `bulk_get_emails_by_id` | Reads up to 10 messages from one mailbox in request order and reports per-UID failures (`not_found`, `too_large`, `invalid_message`). |
+
+Non-ASCII search filters require an IMAP server that supports `ENABLE` and confirms `UTF8=ACCEPT`.
+
+## Quick start with Docker
+
+### Prerequisites
+
+- Docker with Docker Compose
+- An IMAP account with password or app-password login over implicit TLS (for Yahoo Mail, use `imap.mail.yahoo.com:993`, your full email address, and a [Yahoo app password](https://help.yahoo.com/kb/imap-settings-sln4075.html))
+- An OpenAI tunnel and restricted runtime key from [OpenAI Platform Tunnels](https://platform.openai.com/settings/organization/tunnels) (creating a tunnel requires **Tunnels Read + Manage**; running the client requires **Tunnels Read + Use**; see [Secure MCP Tunnels](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels))
+
+### 1. Create an account env file
 
 ```sh
 umask 077
 cp .env.example .env.alex
-cp .env.example .env.sam
 ```
 
-Edit each file with the matching Yahoo address, app password, tunnel ID, and runtime key. Keep the files private and use single quotes around literal credentials. If you exported any of the same variables in your shell, unset them before starting Compose so it reads the account-specific values from the files.
+Fill in `.env.alex` with the account's IMAP credentials, tunnel ID, and runtime key. Use single quotes around literal credentials and keep the file private. If any of the same variables are exported in your shell, unset them before starting Compose so Compose reads from the env file.
+
+### 2. Start the containers
 
 ```sh
 docker compose --env-file .env.alex -p imap-alex up -d --build
-docker compose --env-file .env.sam -p imap-sam up -d --build
 ```
 
-The two containers in each project share a network namespace. Set `MCP_BIND_PORT` in the account’s env file to change the internal MCP port from its default of `8000`. The server, health check, and tunnel client use that value. Both projects can use the same port because each pair has its own loopback interface. Compose publishes no ports on the Docker host. Each tunnel client connects outbound to OpenAI, and each IMAP server connects outbound to Yahoo.
+To run a second account, create a second env file (such as `.env.sam`) with its own tunnel ID and start a separate Compose project (`-p imap-sam`). Both projects can use the default port `8000` because each pair has its own loopback interface.
 
-`IMAP_HOST`, `IMAP_USERNAME`, and `IMAP_PASSWORD` are required. The TLS port defaults to `993`, and the per-operation socket timeout defaults to 10 seconds. Each provider must support IMAP password or app-password login over implicit TLS.
-
-## Connect each account privately to ChatGPT
-
-Check the containers and tunnel client logs for each project.
+### 3. Verify health and tunnel status
 
 ```sh
 docker compose --env-file .env.alex -p imap-alex ps
-docker compose --env-file .env.alex -p imap-alex logs tunnel-client
+docker compose --env-file .env.alex -p imap-alex logs -f imap-mcp
 docker compose --env-file .env.alex -p imap-alex exec tunnel-client tunnel-client doctor --explain
 ```
 
-While the client is running, open [ChatGPT Plugins](https://chatgpt.com/plugins), choose **Add custom MCP server**, and select **Tunnel**. Choose the matching tunnel, give the plugin a distinct name, select **No authentication** for this private endpoint, and install it. Add each plugin in the account or context intended to use that mailbox. A user who can invoke the plugin can search the mailbox configured for its tunnel, so restrict tunnel and plugin access accordingly. [Add custom MCP server](https://developers.openai.com/api/docs/guides/custom-mcp-server)
+### 4. Connect to ChatGPT
 
-## Search mail
+1. Open [ChatGPT Plugins](https://chatgpt.com/plugins) and select **Add custom MCP server**.
+2. Choose **Tunnel**, select the matching tunnel, and give the plugin a distinct name.
+3. Choose **No authentication** for this private tunnel endpoint and install it.
 
-`search_mail` searches `INBOX` by default. Call `list_mailboxes` with no arguments to discover the selectable folders returned by IMAP `LIST`. To search another folder, pass its exact `name` as `mailbox`, for example `{"mailbox":"Archive","subject":"invoice"}`. Each search covers one folder.
+Anyone who can invoke the plugin can search and read the mailbox configured for its tunnel, so restrict tunnel and plugin access to the intended workspace or personal context. After deploying a new version, refresh the tools in your existing ChatGPT plugin. See [Add custom MCP server](https://developers.openai.com/api/docs/guides/custom-mcp-server) for details.
 
-This example finds recent unread invoices from a known sender in `INBOX`.
+## Configuration
 
-```json
-{"sender":"@example.com","subject":"invoice","statuses":["UNSEEN"],"since":"2026-12-01","limit":5}
-```
-
-Filters combine with AND. `text` uses the mail server’s IMAP `TEXT` matching across headers and body. Date filters use the server’s internal message date, with an inclusive `since` and exclusive `before`. Empty arguments return up to 25 recent messages by UID. `limit` can be 1–100. The response includes the mailbox, `uid_validity`, overall match count, and selected message headers. A message deleted between search and fetch may be absent from `messages`.
-
-Search uses `EXAMINE`, `UID SEARCH`, and `UID FETCH` with `BODY.PEEK[HEADER.FIELDS …]` to download only the selected headers. Non-ASCII filters require `ENABLE` and `UTF8=ACCEPT` from the IMAP server.
-
-## Read email
-
-Pass the exact `mailbox`, `uid_validity`, and UID values returned by `search_mail`. If the UIDVALIDITY changed, search the mailbox again to get fresh references.
-
-| Tool | Example arguments |
-| --- | --- |
-| `get_email_by_id` | `{"mailbox":"Archive","uid_validity":42,"uid":123}` |
-| `bulk_get_emails_by_id` | `{"mailbox":"Archive","uid_validity":42,"uids":[123,124]}` |
-
-Both tools return headers, a parsed plain-text or Markdown body, and attachment metadata. They open the mailbox read-only and use `BODY.PEEK[]`, which preserves unread status. Each message can be up to 5 MiB including attachments. Body text is capped at 20,000 characters, and attachment metadata is capped at 100 entries per message. The response indicates when either output is truncated. Bulk reads accept up to 10 UIDs from one mailbox, return results in request order, and report a reason for each failed UID.
-
-After deploying a new version, refresh the tools in your existing ChatGPT plugin.
-
-## Logs
-
-Set `MCP_LOG_LEVEL` in the account’s env file to change the server log level from `INFO`. Use the same variable when running the server directly.
-
-The server writes to stderr in Brixley’s format. Each line starts with the timestamp, level, and logger name. Application events use a JSON message. `server_starting` records the bind address and port. `tool_execution_started` and `tool_execution_completed` share a generated `trace_id` for each call. Completion events include elapsed milliseconds, the outcome, and applicable result counts or failure codes. Unexpected failures record the exception type. Application events omit credentials, tool arguments, mailbox names, UIDs, message contents, and raw exception text.
-
-```sh
-docker compose --env-file .env.alex -p imap-alex logs -f imap-mcp
-```
+| Variable | Required | Default | Description |
+| --- | --- | --- | --- |
+| `IMAP_HOST` | Yes | | IMAP server hostname (printable ASCII). |
+| `IMAP_USERNAME` | Yes | | IMAP login username (printable ASCII). |
+| `IMAP_PASSWORD` | Yes | | IMAP password or app password (printable ASCII). |
+| `IMAP_PORT` | No | `993` | Implicit TLS IMAP port (`1` to `65535`). |
+| `IMAP_TIMEOUT_SECONDS` | No | `10` | Per-operation socket timeout in seconds. |
+| `MCP_BIND_PORT` | No | `8000` | Loopback port used by `imap-mcp`, the health check, and `tunnel-client`. |
+| `MCP_LOG_LEVEL` | No | `INFO` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+| `CONTROL_PLANE_TUNNEL_ID` | Yes (Docker) | | OpenAI tunnel ID for `tunnel-client`. |
+| `CONTROL_PLANE_API_KEY` | Yes (Docker) | | Restricted OpenAI runtime key for `tunnel-client`. |
 
 ## Local development
 
+Python 3.14 is required.
+
 ```sh
 python3.14 -m venv .venv
-.venv/bin/python -m pip install -e .
+.venv/bin/python -m pip install -e '.[dev]'
+```
+
+Run checks and tests:
+
+```sh
 ruff check src tests
 ruff format --check src tests
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Run `ruff format src tests` to apply formatting. If Ruff is unavailable on your PATH, install the dev extra with `.venv/bin/python -m pip install -e '.[dev]'` and use `.venv/bin/ruff`.
+Use `ruff format src tests` to apply formatting. If `ruff` is not on your `PATH`, run `.venv/bin/ruff`.
 
-To run without Docker, export the account’s `IMAP_*` values and start `.venv/bin/imap-mcp`. It binds to `127.0.0.1:8000` by default. Override the port with `MCP_BIND_PORT`. An MCP client or [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) can connect using Streamable HTTP at `/mcp`.
+To run the server without Docker, export `IMAP_HOST`, `IMAP_USERNAME`, and `IMAP_PASSWORD`, then start `.venv/bin/imap-mcp`. It serves Streamable HTTP at `http://127.0.0.1:8000/mcp` for local testing with an MCP client or [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector).
+
+## Contributing
+
+Contributions are welcome. Keep these guidelines in mind when opening a pull request:
+
+- Keep all tools read-only (`EXAMINE`, `BODY.PEEK`, verified TLS) and preserve loopback-only binding.
+- Keep generic IMAP behavior as the baseline; isolate any provider-specific logic behind confirmed provider behavior.
+- Never log credentials, mailbox names, search terms, UIDs, message content, or raw exception messages.
+- Write unit tests with local fixtures and synthetic mail/credentials in `tests/`; do not add live network calls to the automated test suite.
+- Run `ruff check src tests`, `ruff format --check src tests`, and `.venv/bin/python -m unittest discover -s tests -v` before submitting changes.
+
+## License
+
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.

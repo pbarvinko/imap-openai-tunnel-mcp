@@ -1,5 +1,6 @@
 **
 !Dockerfile
+!LICENSE
 !pyproject.toml
 !README.md
 !src/

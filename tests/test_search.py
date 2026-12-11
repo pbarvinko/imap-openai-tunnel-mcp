@@ -1,5 +1,9 @@
+import asyncio
 import imaplib
 import json
+import os
+import threading
+import time
 import unittest
 from datetime import date
 from email import policy
@@ -8,6 +12,7 @@ from unittest.mock import patch
 
 import httpx2
 
+from imap_mcp.config import get_bind_port, get_log_level
 from imap_mcp.imap import (
     ImapError,
     ImapSettings,
@@ -17,6 +22,7 @@ from imap_mcp.imap import (
     list_mailboxes,
     search_mail,
 )
+from imap_mcp.message import attachment_summaries, message_body
 from imap_mcp.server import create_server
 
 SETTINGS = ImapSettings("imap.example.invalid", "test-user", "fixture-only")
@@ -118,6 +124,10 @@ class ImapSearchTests(unittest.TestCase):
     def test_unicode_search_enables_utf8_before_opening_mailbox(self):
         self.client.capabilities = ("IMAP4REV1", "ENABLE", "UTF8=ACCEPT")
         self.client.enable.return_value = "OK", [b""]
+        self.client.response.side_effect = lambda code: {
+            "ENABLED": ("ENABLED", [b"UTF8=ACCEPT"]),
+            "UIDVALIDITY": ("UIDVALIDITY", [b"42"]),
+        }[code]
         self.client.uid.return_value = "OK", [b""]
         search_mail(SETTINGS, SearchFilters(subject="Café"), mailbox="Café & Travel")
         self.client.enable.assert_called_once_with("UTF8=ACCEPT")
@@ -125,6 +135,60 @@ class ImapSearchTests(unittest.TestCase):
         self.client.uid.assert_called_once_with("SEARCH", "SUBJECT", '"Café"')
         methods = [call[0] for call in self.client.method_calls]
         self.assertLess(methods.index("enable"), methods.index("select"))
+
+    def test_unicode_search_fails_when_server_does_not_confirm_enabled(self):
+        self.client.capabilities = ("IMAP4REV1", "ENABLE", "UTF8=ACCEPT")
+        self.client.enable.return_value = "OK", [b""]
+        self.client.response.return_value = "ENABLED", [None]
+        with self.assertRaisesRegex(ImapError, "could not enable UTF-8 search"):
+            search_mail(SETTINGS, SearchFilters(subject="Café"))
+        self.client.select.assert_not_called()
+
+    def test_transport_error_skips_logout_and_shuts_down_socket(self):
+        self.client.uid.side_effect = TimeoutError("timed out")
+        with self.assertRaisesRegex(ImapError, "failed or timed out"):
+            search_mail(SETTINGS, SearchFilters())
+        self.client.logout.assert_not_called()
+        self.client.shutdown.assert_called_once()
+
+    def test_fetch_handles_empty_non_literal_body_and_malformed_headers(self):
+        self.client.uid.side_effect = [
+            ("OK", [b"10 11"]),
+            (
+                "OK",
+                [
+                    b'1 (UID 10 BODY[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)] "")',
+                    (
+                        b"2 (UID 11 BODY[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)] {32}",
+                        b"Subject: Valid\r\nFrom: a@b.test\r\n",
+                    ),
+                    b")",
+                ],
+            ),
+        ]
+        with patch(
+            "imap_mcp.imap.BytesHeaderParser.parsebytes",
+            side_effect=[
+                ValueError("malformed header"),
+                EmailMessage(policy=policy.compat32),
+                EmailMessage(policy=policy.default),
+            ],
+        ):
+            result = search_mail(SETTINGS, SearchFilters(), limit=5)
+        self.assertEqual([message.uid for message in result.messages], [11, 10])
+
+    def test_list_mailboxes_skips_malformed_entries_and_decodes_utf8_fallback(self):
+        self.client.list.return_value = (
+            "OK",
+            [
+                b'() "/" INBOX',
+                b"unexpected unparseable line",
+                (b'() "/" {5}', "Café".encode()),
+                b"",
+            ],
+        )
+        result = list_mailboxes(SETTINGS)
+        self.assertEqual([box.name for box in result.mailboxes], ["INBOX", "Café"])
 
     def test_lists_selectable_mailboxes_and_searches_by_the_returned_name(self):
         self.client.list.return_value = (
@@ -429,3 +493,175 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
             "fixture-only",
         ):
             self.assertNotIn(secret, log_text)
+
+    async def test_limits_concurrent_imap_tool_executions(self):
+        from mcp.server.transport_security import TransportSecuritySettings
+
+        app = create_server(SETTINGS, max_concurrent_requests=2).streamable_http_app(
+            stateless_http=True,
+            json_response=True,
+            transport_security=TransportSecuritySettings(allowed_hosts=["localhost"]),
+        )
+        active = 0
+        max_active = 0
+        lock = threading.Lock()
+
+        def slow_list():
+            nonlocal active, max_active
+            with lock:
+                active += 1
+                max_active = max(max_active, active)
+            time.sleep(0.05)
+            with lock:
+                active -= 1
+            return "OK", [b'() "/" INBOX']
+
+        transport = httpx2.ASGITransport(app=app)
+        async with (
+            app.router.lifespan_context(app),
+            httpx2.AsyncClient(
+                transport=transport,
+                base_url="http://localhost",
+                headers={"accept": "application/json, text/event-stream"},
+            ) as http,
+        ):
+            init = (
+                await http.post(
+                    "/mcp",
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-11-25",
+                            "capabilities": {},
+                            "clientInfo": {"name": "concurrency test", "version": "1"},
+                        },
+                    },
+                )
+            ).json()["result"]
+            http.headers["MCP-Protocol-Version"] = init["protocolVersion"]
+
+            with patch("imap_mcp.imap.imaplib.IMAP4_SSL") as factory:
+                factory.return_value.list.side_effect = slow_list
+                responses = await asyncio.gather(
+                    *(
+                        http.post(
+                            "/mcp",
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": idx,
+                                "method": "tools/call",
+                                "params": {"name": "list_mailboxes", "arguments": {}},
+                            },
+                        )
+                        for idx in range(2, 6)
+                    )
+                )
+            self.assertTrue(all(response.status_code == 200 for response in responses))
+            self.assertLessEqual(max_active, 2)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_bind_port_and_log_level_validation(self):
+        with patch.dict(os.environ, {"MCP_BIND_PORT": "9001"}, clear=False):
+            self.assertEqual(get_bind_port(), 9001)
+        with (
+            patch.dict(os.environ, {"MCP_BIND_PORT": "70000"}, clear=False),
+            self.assertRaises(ValueError),
+        ):
+            get_bind_port()
+        with patch.dict(os.environ, {"MCP_LOG_LEVEL": "warning"}, clear=False):
+            self.assertEqual(get_log_level(), "WARNING")
+        with (
+            patch.dict(os.environ, {"MCP_LOG_LEVEL": "NOTALEVEL"}, clear=False),
+            self.assertRaises(ValueError),
+        ):
+            get_log_level()
+
+    def test_imap_settings_from_env_validation(self):
+        env = {
+            "IMAP_HOST": "imap.example.invalid",
+            "IMAP_USERNAME": "user@example.invalid",
+            "IMAP_PASSWORD": "secret",
+            "IMAP_PORT": "993",
+            "IMAP_TIMEOUT_SECONDS": "5",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            settings = ImapSettings.from_env()
+        self.assertEqual(
+            (settings.host, settings.port, settings.timeout),
+            ("imap.example.invalid", 993, 5.0),
+        )
+        with (
+            patch.dict(os.environ, {**env, "IMAP_TIMEOUT_SECONDS": "nan"}, clear=True),
+            self.assertRaises(ValueError),
+        ):
+            ImapSettings.from_env()
+
+
+class MessageParsingTests(unittest.TestCase):
+    def test_multipart_related_normalizes_content_id_angle_brackets(self):
+        message = EmailMessage()
+        message.make_related()
+        message.set_param("start", "body@example.test")
+        image = EmailMessage()
+        image.set_content(b"\x89PNG", maintype="image", subtype="png")
+        image["Content-ID"] = "<logo@example.test>"
+        html = EmailMessage()
+        html.set_content("<p>Primary body</p>", subtype="html")
+        html["Content-ID"] = "<body@example.test>"
+        message.attach(image)
+        message.attach(html)
+
+        body = message_body(message)
+        self.assertIsNotNone(body)
+        self.assertEqual(body.content, "Primary body")
+        self.assertEqual(body.content_format, "markdown")
+
+    def test_multipart_mixed_keeps_primary_html_over_trailing_plain_footer(self):
+        message = EmailMessage()
+        message.make_mixed()
+        html = EmailMessage()
+        html.set_content("<p>Main newsletter content</p>", subtype="html")
+        footer = EmailMessage()
+        footer.set_content("Unsubscribe footer")
+        message.attach(html)
+        message.attach(footer)
+
+        body = message_body(message)
+        self.assertIsNotNone(body)
+        self.assertEqual(body.content, "Main newsletter content")
+        self.assertEqual(body.content_format, "markdown")
+
+    def test_multipart_alternative_prefers_plain_text(self):
+        message = EmailMessage()
+        message.set_content("Plain version")
+        message.add_alternative("<p>HTML version</p>", subtype="html")
+
+        body = message_body(message)
+        self.assertIsNotNone(body)
+        self.assertEqual(body.content, "Plain version")
+        self.assertEqual(body.content_format, "text")
+
+    def test_truncates_oversized_body_and_attachment_lists(self):
+        message = EmailMessage()
+        message.set_content("a" * 50)
+        for index in range(3):
+            message.add_attachment(
+                b"x",
+                maintype="application",
+                subtype="octet-stream",
+                filename=f"{index}.bin",
+            )
+
+        with (
+            patch("imap_mcp.message.MAX_BODY_CHARS", 10),
+            patch("imap_mcp.message.MAX_ATTACHMENTS", 2),
+        ):
+            body = message_body(message)
+            attachments, truncated = attachment_summaries(message)
+
+        self.assertIsNotNone(body)
+        self.assertEqual((body.content, body.truncated), ("a" * 10, True))
+        self.assertEqual((len(attachments), truncated), (2, True))

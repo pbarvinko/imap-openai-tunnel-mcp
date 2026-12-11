@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import os
 from collections import Counter
 from collections.abc import Callable
 from datetime import date
@@ -39,6 +38,9 @@ from .imap import (
 from .operational_logging import EventLogger, configure_logging, latency_ms
 
 LOG = EventLogger(logging.getLogger(__name__))
+BIND_HOST = "127.0.0.1"
+MAX_CONCURRENT_REQUESTS = 4
+HTTP_CONCURRENCY_LIMIT = MAX_CONCURRENT_REQUESTS * 4
 MessageUid = Annotated[
     int,
     Field(
@@ -63,13 +65,17 @@ SearchUidValidity = Annotated[
 
 
 async def _execute_tool[T, **P](
-    operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+    semaphore: asyncio.Semaphore,
+    operation: Callable[P, T],
+    *args: P.args,
+    **kwargs: P.kwargs,
 ) -> T:
     log = LOG.bind(trace_id=uuid4().hex, tool_name=operation.__name__)
     started_at = perf_counter()
     log.log(logging.INFO, "tool_execution_started")
     try:
-        result = await asyncio.to_thread(operation, *args, **kwargs)
+        async with semaphore:
+            result = await asyncio.to_thread(operation, *args, **kwargs)
     except asyncio.CancelledError:
         log.log(
             logging.INFO,
@@ -133,7 +139,14 @@ async def _execute_tool[T, **P](
     return result
 
 
-def create_server(settings: ImapSettings) -> MCPServer:
+def create_server(
+    settings: ImapSettings,
+    *,
+    max_concurrent_requests: int = MAX_CONCURRENT_REQUESTS,
+) -> MCPServer:
+    if max_concurrent_requests < 1:
+        raise ValueError("max_concurrent_requests must be at least 1.")
+    semaphore = asyncio.Semaphore(max_concurrent_requests)
     server = MCPServer(
         "IMAP Mail",
         instructions=(
@@ -152,7 +165,7 @@ def create_server(settings: ImapSettings) -> MCPServer:
         """List the account's selectable folders. Use this when the user asks what folders are available
         or when you need the exact name of a folder such as Sent or Archive.
         """
-        return await _execute_tool(list_mailboxes, settings)
+        return await _execute_tool(semaphore, list_mailboxes, settings)
 
     @server.tool(name="search_mail", annotations=read_only)
     async def search_mail_tool(
@@ -261,7 +274,7 @@ def create_server(settings: ImapSettings) -> MCPServer:
             on=on,
         )
         return await _execute_tool(
-            search_mail, settings, filters, limit, mailbox=mailbox
+            semaphore, search_mail, settings, filters, limit, mailbox=mailbox
         )
 
     @server.tool(name="get_email_by_id", annotations=read_only)
@@ -272,7 +285,7 @@ def create_server(settings: ImapSettings) -> MCPServer:
         UIDVALIDITY, and UID. Preserves unread status.
         """
         return await _execute_tool(
-            get_email_by_id, settings, mailbox, uid_validity, uid
+            semaphore, get_email_by_id, settings, mailbox, uid_validity, uid
         )
 
     @server.tool(name="bulk_get_emails_by_id", annotations=read_only)
@@ -292,7 +305,7 @@ def create_server(settings: ImapSettings) -> MCPServer:
         one call. Returns results in request order and reports failures by UID. Preserves unread status.
         """
         return await _execute_tool(
-            bulk_get_emails_by_id, settings, mailbox, uid_validity, uids
+            semaphore, bulk_get_emails_by_id, settings, mailbox, uid_validity, uids
         )
 
     return server
@@ -305,7 +318,6 @@ def main() -> None:
         settings = ImapSettings.from_env()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    host = os.getenv("MCP_BIND_HOST", "127.0.0.1")
     app = create_server(settings).streamable_http_app(
         stateless_http=True,
         json_response=True,
@@ -316,8 +328,15 @@ def main() -> None:
     LOG.log(
         logging.INFO,
         "server_starting",
-        bind_host=host,
+        bind_host=BIND_HOST,
         bind_port=port,
         transport="streamable-http",
     )
-    uvicorn.run(app, host=host, port=port, log_config=None, access_log=False)
+    uvicorn.run(
+        app,
+        host=BIND_HOST,
+        port=port,
+        log_config=None,
+        access_log=False,
+        limit_concurrency=HTTP_CONCURRENCY_LIMIT,
+    )

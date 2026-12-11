@@ -34,23 +34,8 @@ def _is_attachment(part: EmailMessage) -> bool:
     )
 
 
-def _body_parts(part: EmailMessage) -> Iterator[EmailMessage]:
-    if _is_attachment(part):
-        return
-    if part.get_content_type() == "multipart/related":
-        children = list(part.iter_parts())
-        if children:
-            start = part.get_param("start")
-            root = next(
-                (child for child in children if start and child["Content-ID"] == start),
-                children[0],
-            )
-            yield from _body_parts(root)
-    elif part.get_content_maintype() == "multipart":
-        for child in part.iter_parts():
-            yield from _body_parts(child)
-    elif part.get_content_type() in {"text/plain", "text/html"}:
-        yield part
+def _normalize_content_id(value: str | None) -> str:
+    return value.strip().strip("<>").strip() if value else ""
 
 
 def _decode_text(part: EmailMessage) -> str:
@@ -66,30 +51,65 @@ def _decode_text(part: EmailMessage) -> str:
     return ""
 
 
-def message_body(message: EmailMessage) -> EmailBody | None:
-    html = ""
-    for part in _body_parts(message):
+def _extract_body(
+    part: EmailMessage,
+) -> tuple[str, Literal["text", "markdown"], str] | None:
+    if _is_attachment(part):
+        return None
+    content_type = part.get_content_type()
+    if content_type == "text/plain":
         content = _decode_text(part)
-        if not content:
-            continue
-        if part.get_content_type() == "text/plain":
-            return EmailBody(
-                content[:MAX_BODY_CHARS],
-                "text",
-                "text/plain",
-                len(content) > MAX_BODY_CHARS,
-            )
+        return (content, "text", "text/plain") if content else None
+    if content_type == "text/html":
+        html = _decode_text(part)
         if not html:
-            html = content
-    if html:
+            return None
         content = markdownify(html, heading_style="ATX", strip=["img"]).strip()
-        return EmailBody(
-            content[:MAX_BODY_CHARS],
-            "markdown",
-            "text/html",
-            len(content) > MAX_BODY_CHARS,
+        return (content, "markdown", "text/html") if content else None
+    if content_type == "multipart/related":
+        children = list(part.iter_parts())
+        if not children:
+            return None
+        start = _normalize_content_id(part.get_param("start"))
+        root = next(
+            (
+                child
+                for child in children
+                if start and _normalize_content_id(child.get("Content-ID")) == start
+            ),
+            children[0],
         )
+        return _extract_body(root)
+    if content_type == "multipart/alternative":
+        fallback = None
+        for child in part.iter_parts():
+            candidate = _extract_body(child)
+            if candidate is None:
+                continue
+            if candidate[2] == "text/plain":
+                return candidate
+            if fallback is None:
+                fallback = candidate
+        return fallback
+    if part.get_content_maintype() == "multipart":
+        for child in part.iter_parts():
+            candidate = _extract_body(child)
+            if candidate is not None:
+                return candidate
     return None
+
+
+def message_body(message: EmailMessage) -> EmailBody | None:
+    extracted = _extract_body(message)
+    if extracted is None:
+        return None
+    content, content_format, mime_type = extracted
+    return EmailBody(
+        content[:MAX_BODY_CHARS],
+        content_format,
+        mime_type,
+        len(content) > MAX_BODY_CHARS,
+    )
 
 
 def attachment_parts(

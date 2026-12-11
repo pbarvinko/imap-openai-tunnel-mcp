@@ -1,15 +1,40 @@
-# IMAP MCP repository guidance
+# Repository instructions
 
-## Runtime invariants
+## Essential context
 
-- Run one IMAP account per server instance. Keep each account’s MCP server and tunnel client on their shared Docker loopback with zero host port mappings. See [README.md](README.md) for deployment.
-- Keep the current tools read-only. Use certificate-verified IMAP TLS, open mailboxes with `EXAMINE`, and use `BODY.PEEK` to preserve unread status.
-- Default searches to `INBOX`. Scope each message reference to its mailbox, UIDVALIDITY, and UID. Check UIDVALIDITY before fetching a referenced message.
-- Enforce input, batch, fetch, and output limits in code. Keep generic IMAP behavior as the baseline and isolate any provider-specific handling behind confirmed provider behavior.
-- Keep credentials in runtime configuration. Log operational counts and stable failure reasons without credentials, mailbox names, UIDs, search terms, email content, or raw exception text.
+- Single-account, read-only Streamable HTTP MCP server (`src/imap_mcp/`) exposing IMAP mailbox listing, search, and email retrieval to ChatGPT via OpenAI’s tunnel client (`compose.yaml`, [README.md](README.md)).
+- Requires Python 3.14 (`pyproject.toml`: `requires-python = ">=3.14,<3.15"`); source uses Python 3.14 syntax (such as unparenthesized multi-exception `except` clauses).
+- Entry point: `imap_mcp.server:main` (`imap-mcp` script).
 
-## Tool metadata and tests
+## Setup and commands
 
-- Keep each tool description and input schema focused on that tool’s inputs, behavior, and outputs. Put tool sequencing and cross-tool instructions in the shared MCP server instructions.
-- Exercise public adapter behavior or MCP endpoints with local fixtures. Use synthetic mail and credentials. Run live Yahoo or tunnel checks separately from the automated suite.
-- Use Python 3.14. Run `ruff check src tests`, `ruff format --check src tests`, and `.venv/bin/python -m unittest discover -s tests -v` before handing off changes.
+Run all commands from the repository root:
+
+- **Create environment:** `python3.14 -m venv .venv && .venv/bin/python -m pip install -e .` (use `'.[dev]'` if `ruff` is not on `PATH`, then invoke `.venv/bin/ruff`).
+- **Lint & format check (read-only):** `ruff check src tests` and `ruff format --check src tests`
+- **Format (modifies files):** `ruff format src tests`
+- **Full test suite (local fixtures, no network):** `.venv/bin/python -m unittest discover -s tests -v`
+- **Targeted test:** `.venv/bin/python -m unittest tests.test_search.<TestClass>.<test_method> -v`
+- **Run locally:** export `IMAP_HOST`, `IMAP_USERNAME`, and `IMAP_PASSWORD`, then run `.venv/bin/imap-mcp` (binds `127.0.0.1:8000` by default; override port with `MCP_BIND_PORT`).
+
+## Change-specific validation
+
+- Before handing off code or test changes, run `ruff check src tests`, `ruff format --check src tests`, and `.venv/bin/python -m unittest discover -s tests -v`.
+- Exercise public adapter behavior or MCP HTTP endpoints with local fixtures and synthetic mail/credentials in `tests/test_search.py`. Keep live Yahoo or tunnel checks separate from the automated suite.
+- For deployment changes (`Dockerfile`, `compose.yaml`), preserve loopback-only binding, zero host port mappings, and `network_mode: service:imap-mcp` between `imap-mcp` and `tunnel-client`.
+
+## Project-specific conventions and pitfalls
+
+- **Read-only IMAP over verified TLS:** Keep tools read-only (`readOnlyHint=True`). Use certificate-verified `IMAP4_SSL`, open mailboxes with `EXAMINE` (`select(..., readonly=True)`), and fetch with `BODY.PEEK` to preserve unread status (`src/imap_mcp/imap.py`).
+- **Message scoping:** Default searches to `INBOX`. Scope message references to `(mailbox, uid_validity, uid)` and check `UIDVALIDITY` before fetching.
+- **Limits & concurrency:** Enforce input, batch, fetch, and output limits in code (`src/imap_mcp/imap.py`, `src/imap_mcp/message.py`), and keep IMAP tool concurrency bounded (`MAX_CONCURRENT_REQUESTS` in `src/imap_mcp/server.py`).
+- **Generic IMAP baseline:** Keep standard IMAP behavior as the baseline and isolate any provider-specific handling behind confirmed provider behavior.
+- **Loopback host constraint:** `imap-mcp` always binds to `127.0.0.1` (`BIND_HOST` in `src/imap_mcp/server.py`), matching `TransportSecuritySettings.allowed_hosts`.
+- **ASCII login & UTF-8 search:** `imaplib` authenticates in ASCII before `ENABLE`, so `IMAP_HOST`, `IMAP_USERNAME`, and `IMAP_PASSWORD` must be printable ASCII. Non-ASCII search terms require `ENABLE` + `UTF8=ACCEPT` confirmed via the `ENABLED` untagged response (`src/imap_mcp/imap.py`).
+- **Log & error redaction:** Keep credentials in runtime configuration. Log only operational counts and stable failure reasons via `EventLogger`—never credentials, mailbox names, UIDs, search terms, email content, or raw exception text (`src/imap_mcp/server.py`, `src/imap_mcp/operational_logging.py`).
+- **Tool metadata:** Keep each tool’s description and schema focused on its own inputs, behavior, and outputs. Put cross-tool sequencing and untrusted-data guidance in the shared `MCPServer` `instructions` (`src/imap_mcp/server.py`).
+
+## Boundaries and approval requirements
+
+- Run one IMAP account per server instance on a shared Docker loopback with zero host port mappings; do not bind `imap-mcp` to non-loopback interfaces.
+- Keep account env files (`.env.*` other than `.env.example`) out of version control and never run live IMAP or tunnel calls inside automated tests.

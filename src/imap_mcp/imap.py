@@ -39,6 +39,9 @@ _MONTHS = (
 )
 _HEADERS = "(UID BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)])"
 _UID = re.compile(rb"(?:[ (])UID ([0-9]+)(?=[ )])", re.IGNORECASE)
+_EMPTY_BODY = re.compile(
+    rb'BODY\[[^\]]*\](?:<[0-9]+>)?\s+(?:""|NIL)(?=[ )])', re.IGNORECASE
+)
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _MAILBOX_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 _LIST_ENTRY = re.compile(
@@ -228,6 +231,17 @@ def _fetch_literals(data: list, requested: list[int]) -> dict[int, bytes]:
     entries = iter(data)
     requested_uids = set(requested)
     for entry in entries:
+        if isinstance(entry, bytes):
+            if _EMPTY_BODY.search(entry):
+                match = _UID.search(entry)
+                if match is None:
+                    raise ImapError(
+                        "The IMAP server returned a FETCH response without a message UID."
+                    )
+                uid = _parse_uid(match[1])
+                if uid in requested_uids:
+                    fetched[uid] = b""
+            continue
         if not isinstance(entry, tuple):
             continue
         prefix, payload = entry
@@ -257,9 +271,24 @@ def _summary_headers(message: EmailMessage) -> list[str | None]:
     return _headers(message, "From", "To", "Subject", "Date", "Message-ID")
 
 
+def _parse_summary_headers(
+    raw: bytes,
+    default_parser: BytesHeaderParser,
+    fallback_parser: BytesHeaderParser,
+) -> list[str | None]:
+    try:
+        return _summary_headers(default_parser.parsebytes(raw))
+    except ValueError, IndexError, TypeError, KeyError, RecursionError:
+        try:
+            return _summary_headers(fallback_parser.parsebytes(raw))
+        except ValueError, IndexError, TypeError, KeyError, RecursionError:
+            return [None, None, None, None, None]
+
+
 @contextmanager
 def _connection(settings: ImapSettings) -> Iterator[imaplib.IMAP4_SSL]:
     client = None
+    transport_failed = False
     try:
         client = imaplib.IMAP4_SSL(
             settings.host,
@@ -278,6 +307,7 @@ def _connection(settings: ImapSettings) -> Iterator[imaplib.IMAP4_SSL]:
             ) from None
         yield client
     except OSError, imaplib.IMAP4.abort:
+        transport_failed = True
         raise ImapError(
             "The IMAP connection failed or timed out.", reason="transport_error"
         ) from None
@@ -287,8 +317,11 @@ def _connection(settings: ImapSettings) -> Iterator[imaplib.IMAP4_SSL]:
         ) from None
     finally:
         if client is not None:
-            with suppress(OSError, imaplib.IMAP4.error):
-                client.logout()
+            if not transport_failed:
+                with suppress(OSError, imaplib.IMAP4.error):
+                    client.logout()
+            with suppress(OSError):
+                client.shutdown()
 
 
 def _decode_mailbox(name: bytes) -> str:
@@ -301,7 +334,11 @@ def _decode_mailbox(name: bytes) -> str:
         padding = "=" * (-len(encoded) % 4)
         return base64.b64decode(encoded + padding, validate=True).decode("utf-16-be")
 
-    return re.sub(r"&([A-Za-z0-9+,]*)-", decode_shift, name.decode("ascii"))
+    try:
+        ascii_name = name.decode("ascii")
+    except UnicodeDecodeError:
+        return name.decode("utf-8")
+    return re.sub(r"&([A-Za-z0-9+,]*)-", decode_shift, ascii_name)
 
 
 def _encode_mailbox(name: str) -> str:
@@ -359,7 +396,7 @@ def list_mailboxes(settings: ImapSettings) -> MailboxList:
             prefix, raw_name = entry, None
         match = _LIST_ENTRY.fullmatch(prefix)
         if match is None:
-            raise ImapError("The IMAP server returned an invalid mailbox listing.")
+            continue
         try:
             flags = match["flags"].decode("ascii").split()
             if any(flag.lower() in {r"\noselect", r"\nonexistent"} for flag in flags):
@@ -368,11 +405,12 @@ def list_mailboxes(settings: ImapSettings) -> MailboxList:
                 raw_name = match["name"]
                 if raw_name.startswith(b'"'):
                     raw_name = re.sub(rb'\\(["\\])', rb"\1", raw_name[1:-1])
-            mailboxes.append(Mailbox(_decode_mailbox(raw_name), flags))
+            decoded_name = _decode_mailbox(raw_name)
+            if not decoded_name or _MAILBOX_CONTROL.search(decoded_name):
+                continue
+            mailboxes.append(Mailbox(decoded_name, flags))
         except ValueError:
-            raise ImapError(
-                "The IMAP server returned an invalid mailbox listing."
-            ) from None
+            continue
     return MailboxList(DEFAULT_MAILBOX, mailboxes)
 
 
@@ -402,6 +440,18 @@ def search_mail(
                     "The IMAP server could not enable UTF-8 search.",
                     reason="utf8_enable_failed",
                 )
+            _, enabled = client.response("ENABLED")
+            enabled_caps = {
+                cap.upper()
+                for line in enabled
+                if line is not None
+                for cap in line.decode("ascii", errors="ignore").split()
+            }
+            if "UTF8=ACCEPT" not in enabled_caps:
+                raise ImapError(
+                    "The IMAP server could not enable UTF-8 search.",
+                    reason="utf8_enable_failed",
+                )
 
         uid_validity = _examine(client, mailbox_argument)
 
@@ -423,9 +473,15 @@ def search_mail(
                     reason="header_fetch_failed",
                 )
             fetched = _fetch_literals(data, selected)
-            parser = BytesHeaderParser(policy=policy.default)
+            default_parser = BytesHeaderParser(policy=policy.default)
+            fallback_parser = BytesHeaderParser(policy=policy.compat32)
             messages = [
-                MessageSummary(uid, *_summary_headers(parser.parsebytes(fetched[uid])))
+                MessageSummary(
+                    uid,
+                    *_parse_summary_headers(
+                        fetched[uid], default_parser, fallback_parser
+                    ),
+                )
                 for uid in selected
                 if uid in fetched
             ]
@@ -491,7 +547,7 @@ def bulk_get_emails_by_id(
                     attachments_truncated,
                 )
             )
-        except ValueError, IndexError, RecursionError:
+        except ValueError, IndexError, TypeError, KeyError, RecursionError:
             failures.append(EmailReadFailure(uid, "invalid_message"))
     return BulkEmailResult(mailbox, uid_validity, emails, failures)
 

@@ -7,7 +7,6 @@ services:
       IMAP_PASSWORD: ${IMAP_PASSWORD:?Set IMAP_PASSWORD in the account env file}
       IMAP_PORT: ${IMAP_PORT:-993}
       IMAP_TIMEOUT_SECONDS: ${IMAP_TIMEOUT_SECONDS:-10}
-      MCP_BIND_HOST: 127.0.0.1
       MCP_BIND_PORT:
       MCP_LOG_LEVEL:
     healthcheck:
@@ -16,6 +15,11 @@ services:
       timeout: 2s
       retries: 5
       start_period: 5s
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     restart: unless-stopped
 
   tunnel-client:

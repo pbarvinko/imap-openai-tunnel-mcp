@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=80"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "imap-openai-tunnel-mcp"
+version = "0.1.0"
+description = "Read-only IMAP search and email retrieval for ChatGPT over MCP"
+readme = "README.md"
+requires-python = ">=3.14,<3.15"
+dependencies = ["markdownify>=1.2,<2", "mcp>=2.3,<3", "pydantic>=2.12,<3", "uvicorn>=0.31.1,<1"]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.17.7,<1"]
+
+[project.scripts]
+imap-mcp = "imap_mcp.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py314"

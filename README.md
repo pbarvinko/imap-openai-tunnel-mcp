@@ -57,8 +57,16 @@ Fill in `.env.alex` with the account's IMAP credentials, tunnel ID, and runtime 
 
 ### 2. Start the containers
 
+For production, pull the numbered image from GitHub Container Registry. The default is release `1`. Production deployment requires that the first release has been published.
+
 ```sh
-docker compose --env-file .env.alex -p imap-alex up -d --build
+docker compose --env-file .env.alex -p imap-alex up -d
+```
+
+For development, use the local checkout. Use the same two Compose files for subsequent development commands.
+
+```sh
+docker compose -f compose.yaml -f compose.dev.yaml --env-file .env.alex -p imap-alex-dev up -d --build
 ```
 
 To run a second account, create a second env file (such as `.env.sam`) with its own tunnel ID and start a separate Compose project (`-p imap-sam`). Both projects can use the default port `8000` because each pair has its own loopback interface.
@@ -92,6 +100,15 @@ Anyone who can invoke the plugin can search and read the mailbox configured for 
 | `MCP_LOG_LEVEL` | No | `INFO` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `CONTROL_PLANE_TUNNEL_ID` | Yes (Docker) | | OpenAI tunnel ID for `tunnel-client`. |
 | `CONTROL_PLANE_API_KEY` | Yes (Docker) | | Restricted OpenAI runtime key for `tunnel-client`. |
+| `IMAP_MCP_IMAGE_TAG` | No | `1` | Numbered server image tag for production Compose. |
+
+## Upgrade or roll back a deployment
+
+Set `IMAP_MCP_IMAGE_TAG` to the desired published release number in the account env file and apply the configuration again. Use the same Compose project name so Compose replaces the existing deployment.
+
+```sh
+docker compose --env-file .env.alex -p imap-alex up -d
+```
 
 ## Local development
 
@@ -113,6 +130,31 @@ ruff format --check src tests
 Use `ruff format src tests` to apply formatting. If `ruff` is not on your `PATH`, run `.venv/bin/ruff`.
 
 To run the server without Docker, export `IMAP_HOST`, `IMAP_USERNAME`, and `IMAP_PASSWORD`, then start `.venv/bin/imap-mcp`. It serves Streamable HTTP at `http://127.0.0.1:8000/mcp` for local testing with an MCP client or [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector).
+
+## Container releases
+
+[VERSION](VERSION) tracks the last allocated container release number. To build a local image tagged with that number for your machine's architecture, run:
+
+```sh
+scripts/build-docker.sh
+```
+
+To publish a release, use a clean `main` checkout synced with `origin/main`, Git push access, and a Docker Buildx builder that supports `linux/amd64` and `linux/arm64`. Sign in to GHCR using an account with package write access and a classic PAT with `write:packages`:
+
+```sh
+docker login ghcr.io -u pbarvinko
+scripts/build-and-push-image.sh
+```
+
+Use the PAT at Docker's password prompt. The release script increments `VERSION`, pushes the commit and Git tag together, and builds from that tagged source. It publishes the numbered image first, then points `:latest` at the same digest. Run one release or retry at a time.
+
+If publication is interrupted after the tag is created, retry that release. Fetch the tag first if resuming from another checkout.
+
+```sh
+scripts/build-and-push-image.sh --resume v1
+```
+
+GHCR creates the package as private on first push. To enable anonymous pulls, open the package's settings and set its visibility to **Public**. GitHub makes this a permanent change. The image contains the server code, and deployments supply their own IMAP and tunnel credentials at runtime. See [GHCR publishing](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) and [package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
 
 ## Contributing
 

@@ -1,0 +1,5 @@
+services:
+  imap-mcp:
+    image: imap-openai-tunnel-mcp:dev
+    build: .
+    pull_policy: build

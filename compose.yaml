@@ -1,6 +1,6 @@
 services:
   imap-mcp:
-    build: .
+    image: ghcr.io/pbarvinko/imap-openai-tunnel-mcp:${IMAP_MCP_IMAGE_TAG:-1}
     environment:
       IMAP_HOST: ${IMAP_HOST:?Set IMAP_HOST in the account env file}
       IMAP_USERNAME: ${IMAP_USERNAME:?Set IMAP_USERNAME in the account env file}

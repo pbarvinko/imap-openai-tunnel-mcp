@@ -11,8 +11,8 @@ The design assumes an attacker may be able to issue any tool call that a linked 
 ## Current trust boundaries
 
 - [Compose](../compose.yaml) publishes no host ports. The tunnel client connects outbound to OpenAI and shares the MCP container's network namespace. The endpoint listens on loopback. The runtime key authenticates the tunnel client to OpenAI. The [setup instructions](../README.md) select no application authentication. The server therefore trusts callers reaching the endpoint equally.
-- [The server](../src/imap_mcp/server.py) limits concurrent IMAP operations to four. [The adapter](../src/imap_mcp/imap.py) uses verified TLS, read-only mailbox selection and BODY.PEEK. Search returns up to 100 headers, bulk retrieval accepts up to ten UIDs, and the message size limit is 5 MiB. Repeated requests can still disclose a large fraction of a mailbox. INBOX is a default. UIDVALIDITY protects against stale references and supplies no proof of authorization.
-- Yahoo credentials stay in the local MCP container. A caller can nevertheless see recovery links, verification codes and private correspondence through ordinary reads. A compromised host or MCP process could also access the underlying credential. Treat its provider-side permissions separately from the tool's read-only behavior.
+- [The server](../src/imap_mcp/server.py) limits concurrent IMAP operations to four. [The adapter](../src/imap_mcp/imap/) uses verified TLS, read-only selection and BODY.PEEK for reads. The always-available move tool can create a destination and move messages between folders. Search returns up to 100 headers, bulk retrieval accepts up to ten UIDs, and bulk reads allow 5 MiB per message and single reads allow 20 MiB per message or encoded attachment section. Repeated requests can still disclose a large fraction of a mailbox. INBOX is a default. UIDVALIDITY protects against stale references and supplies no proof of authorization.
+- Yahoo credentials stay in the local MCP container. A caller can nevertheless see recovery links, verification codes and private correspondence through ordinary reads. A compromised host or MCP process could also access the underlying credential. Treat its provider-side permissions separately from the tools' exposed operations.
 - Results leave the premises for processing by ChatGPT. Stopping the tunnel prevents new requests once disconnected. It cannot recall prior results. Check the personal account's data controls and retention settings separately from enterprise defaults. [OpenAI data controls](https://help.openai.com/en/articles/7730893-data-controls-faq)
 
 ## Lessons from enterprise deployments
@@ -25,7 +25,7 @@ Revisit OAuth if the tunnel becomes shared, independent identity verification be
 
 ## Follow-up tasks
 
-Each task can be delivered separately. Keep new policies explicit and opt-in for existing installations. Invalid enabled policies should fail closed. Preserve the existing tool schemas, redacted logs, read-only semantics, and loopback-only deployment.
+Each task can be delivered separately. Keep new policies explicit and opt-in for existing installations. Invalid enabled policies should fail closed. Preserve the existing tool schemas, redacted logs, read-only semantics for retrieval, and loopback-only deployment.
 
 ### 1. Add persistent disclosure budgets and automatic suspension
 
@@ -57,7 +57,7 @@ Depends on task 1 for suspension events. Extend [operational logging](../src/ima
 
 ### 3. Offer a folder allowlist
 
-Independent of tasks 1–2. Enforce the policy in [imap.py](../src/imap_mcp/imap.py). Filter mailbox listings and check access before selecting a mailbox for search or either read path. Apply the same rule to implicit INBOX, explicit names and direct UID references. Respect IMAP's case-insensitive INBOX and preserve other folder names exactly. Reject invalid or empty enabled configurations.
+Independent of tasks 1–2. Enforce the policy in [the IMAP package](../src/imap_mcp/imap/). Filter mailbox listings and check access before selecting a mailbox for search or either read path. Apply the same rule to implicit INBOX, explicit names and direct UID references. Respect IMAP's case-insensitive INBOX and preserve other folder names exactly. Reject invalid or empty enabled configurations.
 
 **Acceptance** — Test excluded folders with known valid references, default INBOX, mixed-case INBOX, Unicode names and sibling folders with similar prefixes. Confirm denied calls reveal no headers, counts or folder existence. Include body-text search in the review because search can reveal information even when bodies are hidden.
 

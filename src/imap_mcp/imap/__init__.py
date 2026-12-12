@@ -1,0 +1,29 @@
+"""Public interface for the single-account IMAP adapter."""
+
+from ..message import MessageSummary as MessageSummary
+from .connection import ImapError as ImapError
+from .connection import ImapSettings as ImapSettings
+from .connection import InvalidToolArguments as InvalidToolArguments
+from .mailboxes import DEFAULT_MAILBOX as DEFAULT_MAILBOX
+from .mailboxes import Mailbox as Mailbox
+from .mailboxes import MailboxList as MailboxList
+from .mailboxes import list_mailboxes as list_mailboxes
+from .move import MAX_MOVE_EMAILS as MAX_MOVE_EMAILS
+from .move import MoveFailure as MoveFailure
+from .move import MoveResult as MoveResult
+from .move import move_message as move_message
+from .protocol import MAX_UID as MAX_UID
+from .retrieval import MAX_BULK_EMAILS as MAX_BULK_EMAILS
+from .retrieval import MAX_EMAIL_BYTES as MAX_EMAIL_BYTES
+from .retrieval import MAX_SINGLE_BYTES as MAX_SINGLE_BYTES
+from .retrieval import BulkEmailResult as BulkEmailResult
+from .retrieval import EmailDetails as EmailDetails
+from .retrieval import EmailReadFailure as EmailReadFailure
+from .retrieval import EmailResult as EmailResult
+from .retrieval import bulk_get_emails_by_id as bulk_get_emails_by_id
+from .retrieval import get_attachment as get_attachment
+from .retrieval import get_email_by_id as get_email_by_id
+from .search import SearchFilters as SearchFilters
+from .search import SearchResult as SearchResult
+from .search import Status as Status
+from .search import search_mail as search_mail

@@ -2,7 +2,7 @@
 
 ## Essential context
 
-- Single-account, read-only Streamable HTTP MCP server (`src/imap_mcp/`) exposing IMAP mailbox listing, search, and email retrieval to ChatGPT via OpenAI’s tunnel client (`compose.yaml`, [README.md](README.md)).
+- Single-account Streamable HTTP MCP server (`src/imap_mcp/`) exposing IMAP mailbox listing, search, message moves, and email and attachment retrieval to ChatGPT via OpenAI’s tunnel client (`compose.yaml`, [README.md](README.md)).
 - Requires Python 3.14 (`pyproject.toml`: `requires-python = ">=3.14,<3.15"`); source uses Python 3.14 syntax (such as unparenthesized multi-exception `except` clauses).
 - Entry point: `imap_mcp.server:main` (`imap-mcp` script).
 
@@ -25,12 +25,12 @@ Run all commands from the repository root:
 
 ## Project-specific conventions and pitfalls
 
-- **Read-only IMAP over verified TLS:** Keep tools read-only (`readOnlyHint=True`). Use certificate-verified `IMAP4_SSL`, open mailboxes with `EXAMINE` (`select(..., readonly=True)`), and fetch with `BODY.PEEK` to preserve unread status (`src/imap_mcp/imap.py`).
+- **IMAP over verified TLS:** Only `move_message` can select a writable source and create a destination. Keep reads read-only (`readOnlyHint=True`). Use certificate-verified `IMAP4_SSL`, open mailboxes with `EXAMINE` (`select(..., readonly=True)`), and fetch with `BODY.PEEK` to preserve unread status (`src/imap_mcp/imap/`).
 - **Message scoping:** Default searches to `INBOX`. Scope message references to `(mailbox, uid_validity, uid)` and check `UIDVALIDITY` before fetching.
-- **Limits & concurrency:** Enforce input, batch, fetch, and output limits in code (`src/imap_mcp/imap.py`, `src/imap_mcp/message.py`), and keep IMAP tool concurrency bounded (`MAX_CONCURRENT_REQUESTS` in `src/imap_mcp/server.py`).
+- **Limits & concurrency:** Enforce input, batch, fetch, and output limits in code (`src/imap_mcp/imap/`, `src/imap_mcp/message.py`), and keep IMAP tool concurrency bounded (`MAX_CONCURRENT_REQUESTS` in `src/imap_mcp/server.py`).
 - **Generic IMAP baseline:** Keep standard IMAP behavior as the baseline and isolate any provider-specific handling behind confirmed provider behavior.
 - **Loopback host constraint:** `imap-mcp` always binds to `127.0.0.1` (`BIND_HOST` in `src/imap_mcp/server.py`), matching `TransportSecuritySettings.allowed_hosts`.
-- **ASCII login & UTF-8 search:** `imaplib` authenticates in ASCII before `ENABLE`, so `IMAP_HOST`, `IMAP_USERNAME`, and `IMAP_PASSWORD` must be printable ASCII. Non-ASCII search terms require `ENABLE` + `UTF8=ACCEPT` confirmed via the `ENABLED` untagged response (`src/imap_mcp/imap.py`).
+- **ASCII login & UTF-8 search:** `imaplib` authenticates in ASCII before `ENABLE`, so `IMAP_HOST`, `IMAP_USERNAME`, and `IMAP_PASSWORD` must be printable ASCII. Confirm `UTF8=ACCEPT` via the `ENABLED` untagged response before using UTF-8 session mode. When either extension is unavailable, use `UID SEARCH CHARSET UTF-8` with synchronizing literals and keep mailbox names in modified UTF-7 (`src/imap_mcp/imap/`).
 - **Log & error redaction:** Keep credentials in runtime configuration. Log only operational counts and stable failure reasons via `EventLogger`—never credentials, mailbox names, UIDs, search terms, email content, or raw exception text (`src/imap_mcp/server.py`, `src/imap_mcp/operational_logging.py`).
 - **Tool metadata:** Keep each tool’s description and schema focused on its own inputs, behavior, and outputs. Put cross-tool sequencing and untrusted-data guidance in the shared `MCPServer` `instructions` (`src/imap_mcp/server.py`).
 

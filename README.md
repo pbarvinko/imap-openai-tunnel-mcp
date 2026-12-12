@@ -1,6 +1,6 @@
 # IMAP Mail MCP Server
 
-A security-first, read-only Model Context Protocol (MCP) server that connects an IMAP email account to ChatGPT through an OpenAI Secure MCP Tunnel. It lists folders, searches messages, and reads message bodies and attachment metadata without exposing inbound ports, modifying mail, or changing unread status.
+A Model Context Protocol (MCP) server that connects one IMAP account to ChatGPT through an OpenAI Secure MCP Tunnel. It lists folders, searches mail, reads messages and attachments, and moves messages between folders.
 
 ## How it works
 
@@ -21,10 +21,10 @@ Both containers share a single loopback network namespace (`network_mode: servic
 - **Zero exposed ports:** `tunnel-client` establishes an outbound connection to OpenAI, and `compose.yaml` publishes no host ports. You do not need to open firewall ports or expose an HTTP endpoint to the internet.
 - **Loopback-only binding and Host validation:** `imap-mcp` always binds to `127.0.0.1` and enforces loopback `Host` header validation (`TransportSecuritySettings`) against DNS rebinding.
 - **Hardened container runtime:** `imap-mcp` runs as a non-root user (`10001:10001`) with a read-only root filesystem (`read_only: true`), all Linux capabilities dropped (`cap_drop: [ALL]`), and `no-new-privileges:true`.
-- **Read-only IMAP over verified TLS:** Connections use certificate-verified `IMAP4_SSL`, open mailboxes with `EXAMINE`, and read with `BODY.PEEK`. The server exposes no write, delete, move, or flag-mutation tools, and unread messages stay unread.
+- **IMAP over verified TLS** uses certificate-verified `IMAP4_SSL`. Reads use `EXAMINE` and `BODY.PEEK` to preserve unread status. Only `move_message` opens a writable source and may create a destination.
 - **Scoped message references:** Reading a message requires the `mailbox`, `uid_validity`, and `uid` returned by search. If `UIDVALIDITY` changes, the server aborts before fetching so stale UIDs cannot read the wrong message.
 - **Input validation and prompt-injection mitigations:** Search filters and mailbox names reject control characters and escape IMAP quoted strings. HTML-to-Markdown conversion strips `<img>` tags to prevent tracking-pixel or markdown-image exfiltration, and MCP server instructions mark mailbox names and email content as untrusted data.
-- **Bounded resource usage:** Code enforces limits on query length (512 characters), search page size (1 to 100), bulk reads (up to 10 UIDs), message size (5 MiB), body length (20,000 characters), attachment metadata (100 entries), and concurrent IMAP operations (4).
+- **Bounded resource usage:** Code enforces limits on query length (512 characters), search page size (1 to 100), bulk reads (up to 10 UIDs), message size (5 MiB per bulk item, 20 MiB for single reads), body length (20,000 characters), attachment metadata (100 entries), and concurrent IMAP operations (4).
 - **Redacted operational logs:** Credentials stay in runtime environment variables and are excluded from object `repr` and logs. Structured JSON logs on stderr record only trace IDs, timings, counts, and failure codes, omitting credentials, mailbox names, search terms, UIDs, email content, and raw exception text.
 
 ## Available tools
@@ -35,8 +35,16 @@ Both containers share a single loopback network namespace (`network_mode: servic
 | `search_mail` | Searches one mailbox (default `INBOX`) by sender, recipient, subject, body/header text, flags (`UNSEEN`, `SEEN`, `ANSWERED`, `UNANSWERED`, `FLAGGED`, `UNFLAGGED`), or internal date (`since`, `before`, `on`). Returns up to 100 matching message headers, `uid_validity`, and UIDs. |
 | `get_email_by_id` | Reads headers, a plain-text or Markdown body, and attachment metadata for one message. |
 | `bulk_get_emails_by_id` | Reads up to 10 messages from one mailbox in request order and reports per-UID failures (`not_found`, `too_large`, `invalid_message`). |
+| `get_attachment` | Reads an attachment using explicit `mailbox`, `uid_validity`, `uid` and `attachment_id` (for example `part:2`). |
+| `move_message` | Moves 1–100 `uids` using explicit `source_mailbox`, source `uid_validity` and `destination_mailbox`. Creates a missing destination. |
 
-Non-ASCII search filters require an IMAP server that supports `ENABLE` and confirms `UTF8=ACCEPT`.
+Search and message reads include `cc`, `in_reply_to`, `references`, `bcc`, `delivered_to`, a preview of up to 300 characters and optional `bulk_headers` containing available `list_id`, `list_unsubscribe`, `precedence`, `auto_submitted` and `feedback_id` values. HTML previews keep link labels and table values while omitting web link destinations, layout separators and common standalone newsletter controls before truncation. Full bodies retain their Markdown formatting. Search previews start with 4 KiB of the MIME body and expand to 32 KiB for missing, short or CSS-heavy previews. Previews can still be incomplete. Read the full message before relying on details absent from the preview. Search fetches up to 16 KiB of selected headers per message. If those fields omit a multipart boundary or a text message’s transfer encoding, one batched read checks the first 16 KiB of each affected message’s headers before parsing previews.
+
+Attachment reads fetch the selected MIME section (up to 20 MiB before transfer decoding). If the server returns identical payload and MIME header bytes, the adapter retries once using the full message (up to 20 MiB) and extracts the same part locally. Use a single-message read to discover attachments when a bulk item exceeds 5 MiB. PDF conversion uses pdfplumber to detect ruled tables and larger headings. PDF text, HTML and Markdown return Markdown. Plain text and CSV return text. Output is capped at 100,000 UTF-8 bytes with a `truncated` flag. Check `status` for unsupported types, MIME decoding failures, conversion failures or documents without extractable text.
+
+Moves are always exposed and require native IMAP MOVE. Use the exact source reference from search and a nonblank destination path of up to 100 characters. Folder creation requires a usable mailbox listing. Results group source UIDs into `moved_uids`, `failed_uids` and `uncertain_uids`. The server uses COPYUID to confirm destination UIDs and UIDVALIDITY. Without mappings, the server reports success when MOVE returns OK and a follow-up source search confirms disappearance. The `failures` list distinguishes missing messages, rejected moves and messages still in the source. Check both folders before retrying uncertain outcomes. To reverse a move, use the new destination references as the source.
+
+For non-ASCII filters, the adapter uses `UTF8=ACCEPT` when advertised with `ENABLE` and confirmed by the server. Otherwise, when the extensions are unavailable, it sends `UID SEARCH CHARSET UTF-8` with literal search strings. Support for that charset depends on the server.
 
 ## Quick start with Docker
 
@@ -160,7 +168,7 @@ GHCR creates the package as private on first push. To enable anonymous pulls, op
 
 Contributions are welcome. Keep these guidelines in mind when opening a pull request:
 
-- Keep all tools read-only (`EXAMINE`, `BODY.PEEK`, verified TLS) and preserve loopback-only binding.
+- Use verified TLS and loopback-only binding. Keep reads on `EXAMINE` and `BODY.PEEK`. Restrict writes to the move operation.
 - Keep generic IMAP behavior as the baseline; isolate any provider-specific logic behind confirmed provider behavior.
 - Never log credentials, mailbox names, search terms, UIDs, message content, or raw exception messages.
 - Write unit tests with local fixtures and synthetic mail/credentials in `tests/`; do not add live network calls to the automated test suite.

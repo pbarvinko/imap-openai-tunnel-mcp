@@ -1,14 +1,30 @@
-"""Extract the display body and attachment metadata from a MIME message."""
+"""Extract summaries, display bodies and attachments from a MIME message."""
 
+import re
+import subprocess
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Literal
 
 from markdownify import markdownify
 
+from .convert import MAX_OUTPUT_BYTES
+
 MAX_BODY_CHARS = 20_000
 MAX_ATTACHMENTS = 100
+
+# Search and full reads need the same mailing-list signals at every stage.
+_BULK_HEADERS = (
+    "List-Unsubscribe",
+    "List-ID",
+    "Precedence",
+    "Auto-Submitted",
+    "Feedback-ID",
+)
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 @dataclass(frozen=True)
@@ -25,6 +41,105 @@ class AttachmentSummary:
     filename: str | None
     mime_type: str
     size: int | None
+
+
+@dataclass(frozen=True)
+class MessageSummary:
+    uid: int
+    sender: str | None
+    recipient: str | None
+    subject: str | None
+    date_header: str | None
+    message_id: str | None
+    bcc: str | None
+    delivered_to: str | None
+    cc: str | None
+    in_reply_to: str | None
+    references: str | None
+    bulk_headers: dict[str, str] | None
+    snippet: str | None
+
+
+def _headers(message: EmailMessage, *names: str) -> list[str | None]:
+    values = (message.get(name) for name in names)
+    return [
+        _CONTROL.sub(" ", str(value))[:1024] if value is not None else None
+        for value in values
+    ]
+
+
+def _summary_headers(message: EmailMessage):
+    bulk = {
+        name.lower().replace("-", "_"): value
+        for name, value in zip(_BULK_HEADERS, _headers(message, *_BULK_HEADERS))
+        if value
+    }
+    return (
+        *_headers(
+            message,
+            "From",
+            "To",
+            "Subject",
+            "Date",
+            "Message-ID",
+            "Bcc",
+            "Delivered-To",
+            "Cc",
+            "In-Reply-To",
+            "References",
+        ),
+        bulk or None,
+    )
+
+
+_NEWSLETTER_LABELS = {
+    "view in browser",
+    "view this email in your browser",
+    "view online",
+    "trouble viewing this email?",
+    "manage email preferences",
+    "unsubscribe",
+}
+# A partial MIME window can end inside a link destination.
+_WEB_LINK = re.compile(
+    r"\[([^\[\]]*)\]\(https?://(?:[^()\n]|\([^()\n]*\))*(?:\)|$)", re.IGNORECASE
+)
+
+
+def _markdown_snippet_parts(content: str) -> Iterator[str]:
+    def link_label(match: re.Match[str]) -> str:
+        label = match[1]
+        # Drop menu links only. Keep the same words in ordinary prose.
+        if label.strip().casefold() in {"flights & travel info", "manage bookings"}:
+            return ""
+        return label
+
+    content = _WEB_LINK.sub(link_label, content)
+    content = content.translate(
+        str.maketrans({"\u200b": " ", "\ufeff": "", "\u00ad": "", "\u034f": ""})
+    )
+    for line in content.splitlines():
+        line = line.strip()
+        # Nested layout tables can flatten multiple separator rows into one.
+        table = line.startswith("|") and line.endswith("|")
+        cells = re.split(r"(?<=\s)\|(?=\s)", line[1:-1]) if table else [line]
+        for cell in cells:
+            text = " ".join(cell.split())
+            if not text or (table and re.fullmatch(r":?-{3,}:?", text)):
+                continue
+            if text.strip("*_").casefold() not in _NEWSLETTER_LABELS:
+                yield text
+
+
+def _snippet(body: EmailBody | None) -> str | None:
+    if not body:
+        return None
+    parts = (
+        _markdown_snippet_parts(body.content)
+        if body.content_format == "markdown"
+        else body.content.split()
+    )
+    return " ".join(parts)[:300] or None
 
 
 def _is_attachment(part: EmailMessage) -> bool:
@@ -49,6 +164,20 @@ def _decode_text(part: EmailMessage) -> str:
             except LookupError, UnicodeError:
                 continue
     return ""
+
+
+def noisy_plain_text(text: str) -> bool:
+    markers = (
+        "font-family",
+        "font-size",
+        "line-height",
+        "background-color",
+        "color:",
+        "mso-",
+        "@media",
+    )
+    sample = text.lower()
+    return sum(marker in sample for marker in markers) >= 2
 
 
 def _extract_body(
@@ -80,22 +209,21 @@ def _extract_body(
             children[0],
         )
         return _extract_body(root)
-    if content_type == "multipart/alternative":
-        fallback = None
+    if part.get_content_maintype() == "multipart":
+        plain = html = None
         for child in part.iter_parts():
             candidate = _extract_body(child)
             if candidate is None:
                 continue
             if candidate[2] == "text/plain":
+                if not noisy_plain_text(candidate[0]):
+                    return candidate
+                plain = plain or candidate
+            elif content_type != "multipart/alternative":
                 return candidate
-            if fallback is None:
-                fallback = candidate
-        return fallback
-    if part.get_content_maintype() == "multipart":
-        for child in part.iter_parts():
-            candidate = _extract_body(child)
-            if candidate is not None:
-                return candidate
+            else:
+                html = html or candidate
+        return html or plain
     return None
 
 
@@ -140,3 +268,70 @@ def attachment_summaries(message: EmailMessage) -> tuple[list[AttachmentSummary]
             )
         )
     return attachments, False
+
+
+@dataclass(frozen=True)
+class AttachmentResult:
+    attachment_id: str
+    filename: str | None
+    mime_type: str
+    status: Literal[
+        "ok", "unsupported_mime_type", "decoding_failed", "conversion_failed", "no_text"
+    ]
+    content: str | None = None
+    content_format: Literal["text", "markdown"] | None = None
+    truncated: bool = False
+
+
+def attachment_content(attachment_id: str, part: EmailMessage) -> AttachmentResult:
+    if not _is_attachment(part):
+        raise ValueError("Missing attachment")
+    mime = part.get_content_type()
+    filename = part.get_filename()
+    metadata = (attachment_id, filename[:1024] if filename else None, mime)
+    if mime not in {
+        "application/pdf",
+        "text/html",
+        "text/markdown",
+        "text/plain",
+        "text/csv",
+        "application/csv",
+    }:
+        return AttachmentResult(*metadata, "unsupported_mime_type")
+    if mime == "application/pdf":
+        payload = part.get_payload(decode=True)
+    else:
+        payload = _decode_text(part).encode()
+    if not isinstance(payload, bytes) or part.defects:
+        return AttachmentResult(*metadata, "decoding_failed")
+    if mime in {"application/pdf", "text/html"}:
+        try:
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(Path(__file__).with_name("convert.py")),
+                    mime,
+                ],
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=True,
+                env={},
+            )
+        except subprocess.SubprocessError, OSError:
+            return AttachmentResult(*metadata, "conversion_failed")
+        payload = process.stdout
+    content = payload[:MAX_OUTPUT_BYTES].decode("utf-8", errors="ignore").strip()
+    if not content:
+        return AttachmentResult(*metadata, "no_text")
+    return AttachmentResult(
+        *metadata,
+        "ok",
+        content,
+        "markdown"
+        if mime in {"application/pdf", "text/html", "text/markdown"}
+        else "text",
+        len(payload) > MAX_OUTPUT_BYTES,
+    )

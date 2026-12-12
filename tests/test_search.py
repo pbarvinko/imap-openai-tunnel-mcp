@@ -1,10 +1,12 @@
 import asyncio
+import base64
 import imaplib
 import json
 import os
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from datetime import date
 from email import policy
 from email.message import EmailMessage
@@ -16,10 +18,13 @@ from imap_mcp.config import get_bind_port, get_log_level
 from imap_mcp.imap import (
     ImapError,
     ImapSettings,
+    InvalidToolArguments,
     SearchFilters,
     bulk_get_emails_by_id,
+    get_attachment,
     get_email_by_id,
     list_mailboxes,
+    move_message,
     search_mail,
 )
 from imap_mcp.message import attachment_summaries, message_body
@@ -31,12 +36,12 @@ PLAIN_EMAIL = b"Subject: Order confirmation\r\nFrom: shop@example.com\r\n\r\nYou
 
 class ImapSearchTests(unittest.TestCase):
     def setUp(self):
-        factory = self.enterContext(patch("imap_mcp.imap.imaplib.IMAP4_SSL"))
+        factory = self.enterContext(patch("imap_mcp.imap.connection.imaplib.IMAP4_SSL"))
         self.client = factory.return_value
         self.client.select.return_value = "OK", [b"3"]
         self.client.response.return_value = "UIDVALIDITY", [b"42"]
 
-    def test_search_fetches_only_selected_headers_and_sorts_by_uid(self):
+    def test_search_fetches_selected_headers_and_previews_and_sorts_by_uid(self):
         self.client.uid.side_effect = [
             ("OK", [b"9 2 11"]),
             (
@@ -50,11 +55,12 @@ class ImapSearchTests(unittest.TestCase):
                     b")",
                     (
                         b"3 (BODY[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)] {44}",
-                        b"Subject: =?utf-8?b?Q2Fmw6k=?=\r\nFrom: a@example.com\r\n\r\n",
+                        b"Subject: =?utf-8?b?Q2Fmw6k=?=\r\nFrom: a@example.com\r\nList-ID: promo\r\nBcc: other@example.com\r\n\r\n",
                     ),
                     b" UID 11)",
                 ],
             ),
+            ("OK", [(b"3 (UID 11 BODY[TEXT]<0> {5}", b"Hello"), b")"]),
         ]
         result = search_mail(
             SETTINGS,
@@ -81,20 +87,540 @@ class ImapSearchTests(unittest.TestCase):
                 "01-Dec-2026",
             ),
         )
-        self.assertEqual(
-            self.client.uid.call_args_list[1].args,
-            (
-                "FETCH",
-                "11,9",
-                "(UID BODY.PEEK[HEADER.FIELDS (FROM TO SUBJECT DATE MESSAGE-ID)])",
-            ),
-        )
+        command, ids, query = self.client.uid.call_args_list[1].args
+        self.assertEqual((command, ids), ("FETCH", "11,9"))
+        self.assertIn("BODY.PEEK[HEADER.FIELDS", query)
+        self.assertIn("LIST-UNSUBSCRIBE", query)
+        self.assertIn("BODY.PEEK[TEXT]<0.4096>", self.client.uid.call_args.args[2])
+        self.assertEqual(result.messages[0].snippet, "Hello")
+        self.assertEqual(result.messages[0].bulk_headers, {"list_id": "promo"})
+        self.assertEqual(result.messages[0].bcc, "other@example.com")
         self.assertEqual(result.total_matches, 3)
         self.assertEqual(result.uid_validity, 42)
         self.assertEqual([message.uid for message in result.messages], [11, 9])
         self.assertEqual(result.messages[0].subject, "Café")
         self.assertEqual(result.messages[0].sender, "a@example.com")
         self.client.logout.assert_called_once()
+
+    def test_search_extends_noisy_preview_and_matches_full_read(self):
+        message = EmailMessage(policy=policy.SMTP)
+        message["Cc"] = "team@example.com"
+        message["In-Reply-To"] = "<parent@example.com>"
+        message["References"] = "<root@example.com>"
+        message.set_content(
+            "font-family: Arial; font-size: 12px;\n" + "boilerplate\n" * 400
+        )
+        message.add_alternative(
+            "<p>Your order <strong>ships tomorrow</strong>.</p>", subtype="html"
+        )
+        raw = message.as_bytes()
+        headers, body = raw.split(b"\r\n\r\n", 1)
+
+        def response(data):
+            return "OK", [(b"1 (UID 1 BODY[] {100}", data), b")"]
+
+        self.client.uid.side_effect = [
+            ("OK", [b"1"]),
+            response(headers),
+            response(body[:4096]),
+            response(body[4096:]),
+            response(raw),
+        ]
+        summary = search_mail(SETTINGS, SearchFilters()).messages[0]
+        self.assertIn(
+            "CC IN-REPLY-TO REFERENCES", self.client.uid.call_args_list[1].args[2]
+        )
+        self.assertIn("<4096.28672>", self.client.uid.call_args.args[2])
+        self.assertEqual(summary.cc, "team@example.com")
+        self.assertEqual(summary.in_reply_to, "<parent@example.com>")
+        self.assertEqual(summary.references, "<root@example.com>")
+        self.assertIsNone(summary.bulk_headers)
+        self.assertEqual(summary.snippet, "Your order **ships tomorrow**.")
+        email = get_email_by_id(SETTINGS, "INBOX", 42, 1).email
+        self.assertEqual(email.snippet, summary.snippet)
+        self.assertEqual(email.body.mime_type, "text/html")
+
+    def test_search_recovers_missing_multipart_boundaries_in_one_header_fetch(self):
+        def response(parts):
+            entries = []
+            for uid, data in parts.items():
+                entries.extend(
+                    [(f"1 (UID {uid} BODY[] {{{len(data)}}}".encode(), data), b")"]
+                )
+            return "OK", entries
+
+        message = EmailMessage(policy=policy.SMTP)
+        message.set_content("Account update. " * 120)
+        message.add_alternative("<p>Alternative</p>" * 500, subtype="html")
+        message.set_boundary("long-boundary-" * 4)
+        raw = message.as_bytes()
+        headers, body = raw.split(b"\r\n\r\n", 1)
+        self.assertIn(b"\r\n boundary=", headers)
+        selected = b"Subject: Selected\r\nContent-Type: multipart/alternative;\r\n\r\n"
+        mixed = b"Content-Type: multipart/mixed;\r\n\r\n"
+        nested = b"--outer\r\n" + raw + b"\r\n--outer--\r\n"
+        self.client.uid.side_effect = [
+            ("OK", [b"1 2 3"]),
+            response({1: selected, 2: mixed, 3: headers}),
+            response({1: body[:4096], 2: nested[:4096], 3: body[:4096]}),
+            response(
+                {
+                    2: b'Content-Type: multipart/mixed;\r\n boundary="outer"\r\n\r\n',
+                    1: headers + b"\r\n\r\n",
+                }
+            ),
+            response({1: raw}),
+        ]
+        result = search_mail(SETTINGS, SearchFilters())
+        self.client.select.assert_called_once_with('"INBOX"', readonly=True)
+        self.client.uid.assert_called_with(
+            "FETCH", "1,2", "(UID BODY.PEEK[HEADER]<0.16384>)"
+        )
+        self.assertEqual(result.messages[-1].subject, "Selected")
+        full = get_email_by_id(SETTINGS, "INBOX", 42, 1).email
+        self.assertEqual(full.snippet, ("Account update. " * 120)[:300])
+        self.assertEqual([m.snippet for m in result.messages], [full.snippet] * 3)
+
+    def test_search_recovers_omitted_transfer_encoding_before_preview_retry(self):
+        def response(parts):
+            entries = []
+            for uid, data in parts.items():
+                entries.extend(
+                    [(f"1 (UID {uid} BODY[] {{{len(data)}}}".encode(), data), b")"]
+                )
+            return "OK", entries
+
+        headers = b"Subject: Selected\r\nContent-Type: text/html; charset=utf-8\r\n\r\n"
+        qp = b"Content-Transfer-Encoding: quoted-printable\r\n" + headers
+        encoded = (
+            b'<a href=3D"https://example.org/click?ref=3Dabc=\r\ndef">FLIGHTS &amp; TRAVEL INFO</a>'
+            b'<a href=3D"https://example.org/click">MANAGE BOOKINGS</a>'
+            + b"=0A=09" * 800
+            + b"<p>Caf=C3=A9: <strong>delivery tomorrow</strong>. Literal =3D09</p>"
+        )
+        expected = "Café: **delivery tomorrow**. Literal =09"
+        self.client.uid.side_effect = [
+            ("OK", [b"1 2 3 4"]),
+            response({1: headers, 2: headers, 3: qp, 4: headers}),
+            response(
+                {
+                    1: encoded[:4096],
+                    2: base64.b64encode(b"<p>Invoice</p>"),
+                    3: b"Literal =3D0A",
+                    4: b"Plain =09",
+                }
+            ),
+            response(
+                {
+                    4: headers,
+                    2: b"Content-Transfer-Encoding: base64\r\n" + headers,
+                    1: qp.replace(b"Selected", b"Other"),
+                }
+            ),
+            response({1: encoded[4096:]}),
+            response({1: qp + encoded}),
+        ]
+        result = search_mail(SETTINGS, SearchFilters())
+        self.assertEqual(
+            self.client.uid.call_args_list[3].args,
+            ("FETCH", "1,2,4", "(UID BODY.PEEK[HEADER]<0.16384>)"),
+        )
+        self.assertEqual(
+            self.client.uid.call_args_list[4].args,
+            ("FETCH", "1", "(UID BODY.PEEK[TEXT]<4096.28672>)"),
+        )
+        self.assertEqual(
+            [x.snippet for x in result.messages],
+            ["Plain =09", "Literal =0A", "Invoice", expected],
+        )
+        self.assertEqual(result.messages[-1].subject, "Selected")
+        email = get_email_by_id(SETTINGS, "INBOX", 42, 1).email
+        self.assertEqual(email.snippet, expected)
+        self.assertIn("https://example.org/click?ref=abcdef", email.body.content)
+        self.assertIn("MANAGE BOOKINGS", email.body.content)
+
+    def test_layout_tables_trigger_extended_preview_and_match_message_reads(self):
+        message = EmailMessage(policy=policy.SMTP)
+        article = "Delivery tomorrow. " * 25
+        message.set_content(
+            '<table><tr><td><a href="https://example.org/track">View In Browser</a>'
+            + "<table><tr><td>&nbsp;</td><td></td></tr></table>" * 100
+            + f"</td></tr></table><p>{article}</p>",
+            subtype="html",
+            cte="8bit",
+        )
+        raw = message.as_bytes()
+        headers, body = raw.split(b"\r\n\r\n", 1)
+
+        def response(data):
+            return "OK", [(b"1 (UID 1 BODY[] {100}", data), b")"]
+
+        self.client.uid.side_effect = [
+            ("OK", [b"1"]),
+            response(headers),
+            response(body[:4096]),
+            response(body[4096:]),
+            response(raw),
+            response(raw),
+        ]
+        summary = search_mail(SETTINGS, SearchFilters()).messages[0]
+        self.assertIn("BODY.PEEK[TEXT]<4096.28672>", self.client.uid.call_args.args[2])
+        self.assertEqual(summary.snippet, article[:300])
+        email = get_email_by_id(SETTINGS, "INBOX", 42, 1).email
+        bulk = bulk_get_emails_by_id(SETTINGS, "INBOX", 42, [1])
+        self.assertEqual(email.snippet, summary.snippet)
+        self.assertEqual(bulk.emails[0].snippet, summary.snippet)
+        self.assertIn(
+            "[View In Browser](https://example.org/track)", email.body.content
+        )
+        self.assertIn("| --- |", email.body.content)
+
+    def test_preview_keeps_meaningful_cells_links_and_plain_text(self):
+        for subtype, content, expected in [
+            (
+                "html",
+                (
+                    "<table><tr><th>Item</th><th>Total</th></tr>"
+                    "<tr><td>Coffee</td><td>€12.50</td></tr></table>"
+                ),
+                "Item Total Coffee €12.50",
+            ),
+            (
+                "html",
+                (
+                    '<a href="https://example.org/a(b)?id=123">Track order</a>'
+                    "<p>https://example.org/meeting</p>"
+                ),
+                "Track order https://example.org/meeting",
+            ),
+            ("html", "<p>View this email in your browser</p><p>Unsubscribe</p>", None),
+            (
+                "html",
+                (
+                    "<p>\u200b&nbsp;\u00ad</p><p>Ваше замовлення <b>готове</b></p>"
+                    "<p>Your request to unsubscribe has been processed.</p>"
+                ),
+                "Ваше замовлення **готове** Your request to unsubscribe has been processed.",
+            ),
+            ("plain", "| --- | text |\nUnsubscribe", "| --- | text | Unsubscribe"),
+        ]:
+            with self.subTest(content=content):
+                message = EmailMessage(policy=policy.SMTP)
+                message.set_content(content, subtype=subtype)
+                self.client.uid.return_value = (
+                    "OK",
+                    [(b"1 (UID 1 BODY[] {100}", message.as_bytes()), b")"],
+                )
+                email = get_email_by_id(SETTINGS, "INBOX", 42, 1).email
+                self.assertEqual(email.snippet, expected)
+
+    def test_verified_move_without_mapping_and_quoted_destinations(self):
+        for name, quoted in [
+            ("promo-auto", '"promo-auto"'),
+            ("My folder", '"My folder"'),
+            ('A "quote"', r'"A \"quote\""'),
+        ]:
+            for exists in (True, False):
+                with self.subTest(name=name, exists=exists):
+                    self.client.reset_mock()
+                    self.client.capability.return_value = "OK", [b"MOVE"]
+                    folders = [b'() "/" INBOX']
+                    if exists:
+                        folders.append(b'() "/" ' + quoted.encode())
+                    self.client.list.return_value = "OK", folders
+                    self.client.create.return_value = "OK", []
+                    self.client.response.side_effect = [
+                        ("UIDVALIDITY", [b"42"]),
+                        ("COPYUID", [None]),
+                    ]
+                    self.client.uid.side_effect = [
+                        ("OK", [b"2"]),
+                        ("OK", [None]),
+                        ("OK", [b""]),
+                    ]
+                    result = move_message(SETTINGS, "INBOX", name, 42, [2, 3])
+                    self.client.list.assert_called_once_with()
+                    if exists:
+                        self.client.create.assert_not_called()
+                    else:
+                        self.client.create.assert_called_once_with(quoted)
+                    self.assertEqual(
+                        self.client.uid.call_args_list[1].args, ("MOVE", "2", quoted)
+                    )
+                    self.assertEqual(result.moved_uids, [2])
+                    self.assertEqual(result.destination_uids, {})
+                    self.assertEqual(result.failures[0].reason, "message_not_found")
+
+    def test_invalid_destination_before_connection(self):
+        for name in ("   ", "x" * 101, "X\r\nY"):
+            with self.assertRaises(InvalidToolArguments):
+                move_message(SETTINGS, "INBOX", name, 42, [1])
+        self.client.login.assert_not_called()
+
+    def test_unreliable_discovery_prevents_writes(self):
+        self.client.capability.return_value = "OK", [b"MOVE"]
+        self.client.uid.return_value = "OK", [b"1"]
+        self.client.list.side_effect = [
+            ("OK", [b'() "/" INBOX', b"not-a-valid-list-response"]),
+            ("OK", [None]),
+            TimeoutError(),
+            ("NO", []),
+        ]
+        for _ in range(4):
+            with self.assertRaises(ImapError):
+                move_message(SETTINGS, "INBOX", "promo-auto", 42, [1])
+        self.client.create.assert_not_called()
+        self.assertTrue(
+            all(call.args[0] == "SEARCH" for call in self.client.uid.call_args_list)
+        )
+
+    def test_creation_rejection_stops_move(self):
+        self.client.capability.return_value = "OK", [b"MOVE"]
+        self.client.uid.return_value = "OK", [b"1"]
+        self.client.list.return_value = "OK", [b'() "/" INBOX']
+        self.client.create.return_value = "NO", []
+        with self.assertRaises(ImapError) as error:
+            move_message(SETTINGS, "INBOX", "promo-auto", 42, [1])
+        self.assertEqual(error.exception.reason, "create_failed")
+        self.client.uid.assert_called_once_with("SEARCH", "UID", "1")
+
+    def test_single_read_discovers_large_attachment(self):
+        message = EmailMessage(policy=policy.SMTP)
+        message.set_content("report")
+        message.add_attachment(
+            b"a" * (5 * 1024 * 1024 + 1),
+            maintype="text",
+            subtype="plain",
+            filename="report.txt",
+        )
+        raw = message.as_bytes()
+        self.client.uid.return_value = "OK", [(b"1 (UID 9 BODY[] {100}", raw), b")"]
+        result = get_email_by_id(SETTINGS, "Travel/Trips", 42, 9)
+        self.assertEqual(result.email.attachments[0].attachment_id, "part:2")
+        attachment = self.read_part("text/plain", b"a" * (5 * 1024 * 1024 + 1))
+        self.assertTrue(attachment.truncated)
+        self.assertEqual(len(attachment.content), 100000)
+
+    def test_move_nested_mailbox_creation_and_mapping(self):
+        self.client.capability.return_value = "OK", [b"IMAP4rev1 MOVE UIDPLUS"]
+        self.client.response.side_effect = [
+            ("UIDVALIDITY", [b"42"]),
+            ("COPYUID", [b"57 4:5 10:11"]),
+        ]
+        self.client.uid.side_effect = [
+            ("OK", [b"4 5"]),
+            ("OK", [None]),
+        ]
+        self.client.list.return_value = "OK", [b'() "/" INBOX']
+        self.client.create.return_value = "OK", []
+        result = move_message(SETTINGS, "Travel/Trips", "Saved/Café", 42, [4, 5, 6, 4])
+        self.client.select.assert_called_once_with('"Travel/Trips"', readonly=False)
+        self.client.create.assert_called_once_with('"Saved/Caf&AOk-"')
+        self.assertEqual(
+            self.client.uid.call_args.args, ("MOVE", "4,5", '"Saved/Caf&AOk-"')
+        )
+        self.assertEqual(result.destination_uids, {"4": 10, "5": 11})
+        self.assertEqual(result.destination_uid_validity, 57)
+        self.assertEqual(result.moved_uids, [4, 5])
+        self.assertEqual(result.failed_uids, [6])
+
+    def test_partial_move_checks_unmapped_source_messages(self):
+        self.client.capability.return_value = "OK", [b"MOVE"]
+        self.client.list.return_value = "OK", [b'() "/" Archive']
+        self.client.response.side_effect = [
+            ("UIDVALIDITY", [b"42"]),
+            ("COPYUID", [b"55 1 11"]),
+        ]
+        self.client.uid.side_effect = [
+            ("OK", [b"1 2 3"]),
+            ("NO", [b"partial"]),
+            ("OK", [b"2"]),
+        ]
+        result = move_message(SETTINGS, "Saved", "Archive", 42, [1, 2, 3])
+        self.assertEqual(result.moved_uids, [1])
+        self.assertEqual(result.failed_uids, [2])
+        self.assertEqual(result.failures[0].reason, "move_rejected")
+        self.assertEqual(result.uncertain_uids, [3])
+        self.client.create.assert_not_called()
+
+    def test_unverified_move_without_mapping(self):
+        self.client.capability.return_value = "OK", [b"MOVE"]
+        self.client.list.return_value = "OK", [b'() "/" Archive']
+        self.client.response.side_effect = [
+            ("UIDVALIDITY", [b"42"]),
+            ("COPYUID", [None]),
+        ]
+        self.client.uid.side_effect = [("OK", [b"1"]), ("OK", [None]), ("OK", [None])]
+        result = move_message(SETTINGS, "Saved", "Archive", 42, [1])
+        self.assertEqual(result.uncertain_uids, [1])
+        self.assertEqual(result.moved_uids, [])
+
+    def test_move_requires_native_support(self):
+        self.client.capability.return_value = "OK", [b"IMAP4rev1 UIDPLUS"]
+        with self.assertRaises(ImapError):
+            move_message(SETTINGS, "Saved", "Archive", 42, [1])
+        self.client.uid.assert_not_called()
+        self.client.create.assert_not_called()
+
+    def test_full_message_metadata(self):
+        raw = (
+            b"Delivered-To: me@example.com\r\nList-Unsubscribe: <mailto:off@example.com>\r\nPrecedence: bulk\r\nAuto-Submitted: auto-generated\r\nFeedback-ID: campaign\r\n\r\n"
+            + b"x" * 500
+        )
+        self.client.uid.return_value = "OK", [(b"1 (UID 1 BODY[] {650}", raw), b")"]
+        email = get_email_by_id(SETTINGS, "Archive", 42, 1).email
+        self.assertEqual(email.delivered_to, "me@example.com")
+        self.assertEqual(email.snippet, "x" * 300)
+        self.assertEqual(
+            email.bulk_headers,
+            {
+                "list_unsubscribe": "<mailto:off@example.com>",
+                "precedence": "bulk",
+                "auto_submitted": "auto-generated",
+                "feedback_id": "campaign",
+            },
+        )
+
+    def test_move_lost_response_is_uncertain(self):
+        self.client.capability.return_value = "OK", [b"MOVE"]
+        self.client.list.return_value = "OK", [b'() "/" Archive']
+        self.client.uid.side_effect = [("OK", [b"2"]), TimeoutError()]
+        result = move_message(SETTINGS, "Saved", "Archive", 42, [2, 3])
+        self.assertEqual(result.uncertain_uids, [2])
+        self.assertEqual(result.failed_uids, [3])
+        self.assertEqual(self.client.uid.call_count, 2)
+
+    def test_reject_invalid_or_stale_references(self):
+        with self.assertRaises(InvalidToolArguments):
+            move_message(SETTINGS, "Saved", "Saved", 42, [1])
+        with self.assertRaises(InvalidToolArguments):
+            get_attachment(SETTINGS, "Saved", 42, 1, "part:1] FLAGS")
+        with self.assertRaises(ImapError):
+            move_message(SETTINGS, "Saved", "Archive", 41, [1])
+        with self.assertRaises(ImapError):
+            get_attachment(SETTINGS, "Saved", 41, 1, "part:2")
+        self.client.uid.assert_not_called()
+        self.client.create.assert_not_called()
+
+    def read_part(self, mime, payload):
+        headers = f'Content-Type: {mime}\r\nContent-Disposition: attachment; filename="test"\r\n\r\n'.encode()
+        self.client.uid.side_effect = [
+            ("OK", [(b"1 (UID 9 BODY[2.1] {20}", payload), b")"]),
+            ("OK", [(b"1 (UID 9 BODY[2.1.MIME] {50}", headers), b")"]),
+        ]
+        return get_attachment(SETTINGS, "Travel/Trips", 42, 9, "part:2.1")
+
+    def test_attachment_conversion_and_limits(self):
+        result = self.read_part("text/html", b"<h1>Invoice</h1>")
+        self.assertEqual(result.content, "# Invoice")
+        self.assertEqual(result.content_format, "markdown")
+        self.client.select.assert_called_once_with('"Travel/Trips"', readonly=True)
+        self.assertEqual(
+            [call.args for call in self.client.uid.call_args_list],
+            [
+                ("FETCH", "9", "(UID BODY.PEEK[2.1]<0.20971521>)"),
+                ("FETCH", "9", "(UID BODY.PEEK[2.1.MIME]<0.16385>)"),
+            ],
+        )
+        result = self.read_part("text/csv", b"x" * 100001)
+        self.assertTrue(result.truncated)
+        self.assertEqual(len(result.content), 100000)
+        self.assertEqual(
+            self.read_part("image/png", b"x").status, "unsupported_mime_type"
+        )
+        self.assertEqual(
+            self.read_part("application/pdf", b"bad").status, "conversion_failed"
+        )
+
+    def test_duplicate_mime_headers_recover_only_requested_part(self):
+        message = EmailMessage(policy=policy.SMTP)
+        message.set_content("private body")
+        for text in ("requested", "different"):
+            message.add_attachment(text, filename="same.txt")
+        headers = (
+            b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n"
+            b"Content-Disposition: attachment\r\n\r\n"
+        )
+
+        def response(section, data):
+            prefix = f"1 (UID 9 BODY[{section}]<0> {{{len(data)}}}".encode()
+            return "OK", [(prefix, data), b")"]
+
+        def duplicate(full):
+            self.client.uid.side_effect = [
+                response("2", headers),
+                response("2.MIME", headers),
+                response("", full),
+            ]
+
+        duplicate(message.as_bytes())
+        result = get_attachment(SETTINGS, "INBOX", 42, 9, "part:2")
+        self.assertEqual(result.content, "requested")
+        self.client.uid.assert_called_with(
+            "FETCH", "9", "(UID BODY.PEEK[]<0.20971521>)"
+        )
+        self.client.select.assert_called_once_with('"INBOX"', readonly=True)
+
+        duplicate(PLAIN_EMAIL)
+        with self.assertRaises(ImapError) as error:
+            get_attachment(SETTINGS, "INBOX", 42, 9, "part:2")
+        self.assertEqual(error.exception.reason, "not_found")
+
+        duplicate(message.as_bytes())
+        with (
+            patch("imap_mcp.imap.retrieval.MAX_SINGLE_BYTES", len(headers)),
+            self.assertRaises(ImapError) as error,
+        ):
+            get_attachment(SETTINGS, "INBOX", 42, 9, "part:2")
+        self.assertEqual(error.exception.reason, "too_large")
+
+    def test_pdf_attachment(self):
+        from io import BytesIO
+
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+        writer = PdfWriter()
+        page = writer.add_blank_page(200, 200)
+        font = DictionaryObject(
+            {
+                NameObject("/Type"): NameObject("/Font"),
+                NameObject("/Subtype"): NameObject("/Type1"),
+                NameObject("/BaseFont"): NameObject("/Helvetica"),
+            }
+        )
+        page[NameObject("/Resources")] = DictionaryObject(
+            {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})}
+        )
+        stream = DecodedStreamObject()
+        stream.set_data(
+            b"BT /F1 16 Tf 10 170 Td (Invoice) Tj ET\n"
+            b"10 60 180 80 re S 100 60 m 100 140 l S 10 100 m 190 100 l S\n"
+            b"BT /F1 10 Tf 20 120 Td (Item) Tj 90 0 Td (Price) Tj ET\n"
+            b"BT /F1 10 Tf 20 80 Td (Coffee) Tj 90 0 Td (12.50) Tj ET\n"
+        )
+        page.replace_contents(stream)
+        output = BytesIO()
+        writer.write(output)
+        result = self.read_part(
+            "application/pdf\r\nContent-Transfer-Encoding: base64",
+            base64.b64encode(output.getvalue()),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertIn("| Item | Price |", result.content)
+        self.assertIn("| Coffee | 12.50 |", result.content)
+        self.assertIn("Invoice", result.content)
+        self.assertEqual(result.content.count("Coffee"), 1)
+        # Large embedded metadata must not cause rejection of a small converted document.
+        writer.add_metadata({"/Subject": "x" * 512001})
+        large = BytesIO()
+        writer.write(large)
+        result = self.read_part(
+            "application/pdf\r\nContent-Transfer-Encoding: base64",
+            base64.b64encode(large.getvalue()),
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertIn("| Coffee | 12.50 |", result.content)
 
     def test_empty_mailbox_skips_fetch(self):
         self.client.uid.return_value = "OK", [None]
@@ -105,6 +631,7 @@ class ImapSearchTests(unittest.TestCase):
 
     def test_invalid_queries_fail_before_login(self):
         for filters in (
+            SearchFilters(text="ї\ud800"),
             SearchFilters(text="first\r\nsecond"),
             SearchFilters(since=date(2026, 12, 1), on=date(2026, 12, 4)),
         ):
@@ -120,6 +647,81 @@ class ImapSearchTests(unittest.TestCase):
             search_mail(SETTINGS, SearchFilters())
         self.assertNotIn("private provider response", str(caught.exception))
         self.client.logout.assert_called_once()
+
+    def test_unicode_search_literal_wire_format(self):
+        class ScriptedIMAP(imaplib.IMAP4):
+            def open(self, *args):
+                self.sent = []
+                self.replies = iter(
+                    [
+                        b"* PREAUTH ready",
+                        b"* CAPABILITY IMAP4rev1 ENABLE LITERAL+",
+                        b"{tag} OK capabilities",
+                        b"* 1 EXISTS",
+                        b"* OK [UIDVALIDITY 42] valid",
+                        b"{tag} OK examined",
+                        *replies,
+                    ]
+                )
+
+            def send(self, data):
+                self.sent.append(data)
+
+            def readline(self):
+                return (
+                    next(self.replies).replace(
+                        b"{tag}", self.tagpre + str(self.tagnum - 1).encode()
+                    )
+                    + b"\r\n"
+                )
+
+        for filters, lines in [
+            (
+                SearchFilters(subject="Замовлення відправлене", on=date(2026, 11, 24)),
+                ["ON 24-Nov-2026 SUBJECT {43}", "Замовлення відправлене"],
+            ),
+            (
+                SearchFilters(text="Приємного читання", on=date(2026, 11, 24)),
+                ["ON 24-Nov-2026 TEXT {33}", "Приємного читання"],
+            ),
+            (
+                SearchFilters(
+                    sender="É",
+                    recipient="李",
+                    subject='é"\\',
+                    text="ї",
+                    statuses=("UNSEEN",),
+                ),
+                ["UNSEEN FROM {2}", "É TO {3}", "李 SUBJECT {4}", 'é"\\ TEXT {2}', "ї"],
+            ),
+            (
+                SearchFilters(sender="example.org", subject="Украї"),
+                ['FROM "example.org" SUBJECT {10}', "Украї"],
+            ),
+        ]:
+            with self.subTest(filters=filters):
+                replies = [b"+ continue"] * (len(lines) - 1) + [
+                    b"* SEARCH",
+                    b"{tag} OK searched",
+                ]
+                client = ScriptedIMAP()
+                with patch(
+                    "imap_mcp.imap.search._connection", return_value=nullcontext(client)
+                ):
+                    result = search_mail(SETTINGS, filters, mailbox="Café & Travel")
+                self.assertEqual(result.total_matches, 0)
+                self.assertEqual(
+                    b"".join(client.sent),
+                    client.tagpre
+                    + b"0 CAPABILITY\r\n"
+                    + client.tagpre
+                    + b'1 EXAMINE "Caf&AOk- &- Travel"\r\n'
+                    + client.tagpre
+                    + b"2 UID SEARCH CHARSET UTF-8 "
+                    + "\r\n".join(lines).encode()
+                    + b"\r\n",
+                )
+                self.assertIsNone(client.literal)
 
     def test_unicode_search_enables_utf8_before_opening_mailbox(self):
         self.client.capabilities = ("IMAP4REV1", "ENABLE", "UTF8=ACCEPT")
@@ -165,9 +767,10 @@ class ImapSearchTests(unittest.TestCase):
                     b")",
                 ],
             ),
+            ("OK", []),
         ]
         with patch(
-            "imap_mcp.imap.BytesHeaderParser.parsebytes",
+            "imap_mcp.imap.search.BytesHeaderParser.parsebytes",
             side_effect=[
                 ValueError("malformed header"),
                 EmailMessage(policy=policy.compat32),
@@ -247,7 +850,7 @@ class ImapSearchTests(unittest.TestCase):
             '"Caf&AOk- &- Travel"', readonly=True
         )
         self.client.uid.assert_called_once_with(
-            "FETCH", "12", "(UID BODY.PEEK[]<0.5242881>)"
+            "FETCH", "12", "(UID BODY.PEEK[]<0.20971521>)"
         )
         self.assertEqual(result.email.subject, "Faktúra")
         self.assertEqual(result.email.body.content, "# Invoice\n\nPayment received")
@@ -273,7 +876,7 @@ class ImapSearchTests(unittest.TestCase):
                 b")",
             ],
         )
-        with patch("imap_mcp.imap.MAX_EMAIL_BYTES", len(PLAIN_EMAIL)):
+        with patch("imap_mcp.imap.retrieval.MAX_EMAIL_BYTES", len(PLAIN_EMAIL)):
             result = bulk_get_emails_by_id(SETTINGS, "Archive", 42, [5, 4, 2, 3, 5])
 
         self.assertEqual([email.uid for email in result.emails], [5, 2])
@@ -344,12 +947,21 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                     "search_mail",
                     "get_email_by_id",
                     "bulk_get_emails_by_id",
+                    "get_attachment",
+                    "move_message",
                 },
             )
             for tool in tools:
-                self.assertTrue(tool["annotations"]["readOnlyHint"])
+                self.assertEqual(
+                    tool["annotations"]["readOnlyHint"], tool["name"] != "move_message"
+                )
+                if tool["name"] in {"move_message", "get_attachment"}:
+                    self.assertCountEqual(
+                        tool["inputSchema"]["required"],
+                        tool["inputSchema"]["properties"],
+                    )
                 self.assertIn("outputSchema", tool)
-            with patch("imap_mcp.imap.imaplib.IMAP4_SSL") as factory:
+            with patch("imap_mcp.imap.connection.imaplib.IMAP4_SSL") as factory:
                 mailbox = factory.return_value
                 mailbox.list.return_value = (
                     "OK",
@@ -395,6 +1007,21 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                     "SEARCH", "TEXT", '"private query"', "SINCE", "01-Dec-2026"
                 )
                 self.assertEqual(mailbox.select.call_args.args, ('"INBOX"',))
+                mailbox.capabilities = ("IMAP4REV1", "ENABLE")
+                mailbox.uid.return_value = (
+                    "NO",
+                    [b"[BADCHARSET (US-ASCII)] private rejection"],
+                )
+                rejected = await rpc(
+                    "tools/call",
+                    {"name": "search_mail", "arguments": {"subject": "Приватний"}},
+                )
+                self.assertTrue(rejected["isError"])
+                self.assertIn(
+                    "mail server does not support UTF-8", rejected["content"][0]["text"]
+                )
+                self.assertNotIn("private rejection", str(rejected))
+                mailbox.uid.return_value = "OK", [b""]
                 selected = await rpc(
                     "tools/call",
                     {
@@ -437,6 +1064,29 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     bulk["structuredContent"]["failures"],
                     [{"uid": 8, "reason": "not_found"}],
+                )
+                headers = (
+                    b"Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n"
+                    b"Content-Disposition: attachment; filename=private.pdf\r\n\r\n"
+                )
+                mailbox.uid.side_effect = [
+                    ("OK", [(b"1 (UID 9 BODY[2] {1}", b"A"), b")"]),
+                    ("OK", [(b"1 (UID 9 BODY[2.MIME] {100}", headers), b")"]),
+                ]
+                attachment = await rpc(
+                    "tools/call",
+                    {
+                        "name": "get_attachment",
+                        "arguments": {
+                            "mailbox": "INBOX",
+                            "uid_validity": 42,
+                            "uid": 9,
+                            "attachment_id": "part:2",
+                        },
+                    },
+                )
+                self.assertEqual(
+                    attachment["structuredContent"]["status"], "decoding_failed"
                 )
                 mailbox.login.side_effect = imaplib.IMAP4.error(
                     "private login response"
@@ -481,12 +1131,21 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
             {event["reason"] for event in finished if "reason" in event},
             {
                 "authentication_failed",
+                "search_charset_unsupported",
                 "unexpected_error",
             },
         )
+        (attachment_event,) = [
+            event for event in finished if event["tool_name"] == "get_attachment"
+        ]
+        self.assertEqual(attachment_event["outcome"], "failed")
+        self.assertEqual(attachment_event["attachment_status"], "decoding_failed")
         log_text = "\n".join(captured.output)
+        self.assertNotIn("private.pdf", log_text)
         for secret in (
             "private query",
+            "Приватний",
+            "private rejection",
             "Your order shipped",
             "private login response",
             "private exception text",
@@ -542,7 +1201,7 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
             ).json()["result"]
             http.headers["MCP-Protocol-Version"] = init["protocolVersion"]
 
-            with patch("imap_mcp.imap.imaplib.IMAP4_SSL") as factory:
+            with patch("imap_mcp.imap.connection.imaplib.IMAP4_SSL") as factory:
                 factory.return_value.list.side_effect = slow_list
                 responses = await asyncio.gather(
                     *(

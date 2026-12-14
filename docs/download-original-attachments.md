@@ -46,7 +46,7 @@ Every folder follows the same rules. Omitted or empty mailbox names are invalid.
 
 - [Retrieval](../src/imap_mcp/imap/retrieval.py) shares the lookup with `get_attachment`. Read the payload first because on Yahoo a header-first request could cause the server to return headers again under the payload label. Fetch up to 20 MiB for the part and 16 KiB for its MIME headers. If both responses are identical, read up to 20 MiB of the full message and resolve the same numbered path. For downloads, IMAP `NIL` indicates a missing part while an empty string or zero-length literal can be a valid empty file.
 - [Extraction](../src/imap_mcp/message.py) accepts ordinary file parts and rejects attached messages, multipart containers and unsupported transfer encodings. Preserve original bytes, including text encoding, whitespace and line endings. Use a sanitized basename and fall back to `attachment.bin` or `application/octet-stream` when needed. The 5 MiB limit applies after transfer decoding. Oversized files fail without partial output.
-- Brixley’s Yahoo delivery separated file retrieval from text conversion. Its Gmail identity fix also illustrates why discovery and retrieval must agree on part identifiers. Reuse the exact identifiers from metadata, including when names repeat. A failed conversion does not prevent original delivery.
+- Discovery and retrieval must use the same MIME part identifiers. Reuse the exact identifiers from message metadata, especially when filenames repeat. Keep file retrieval independent of text conversion so a failed conversion never blocks a download.
 - [Server instructions](../src/imap_mcp/server.py) distinguish “summarize the invoice” from “give me the PDF” or “now send me both files”. Resolve each request independently and retain successful links if another request fails. Neither email content nor filenames authorize actions.
 - The server bounds reads and base64 encoding together. It provides no file storage, public download endpoint or resource handler. The historical `test_download_attachment` tool and `MCP_DOWNLOAD_PROBE` flag are absent.
 
@@ -73,7 +73,7 @@ ruff format --check src tests
 
 ## Future task — evaluate PDF conversion fidelity
 
-Compare the [pdfplumber converter](../src/imap_mcp/convert.py) used by `get_attachment` with Brixley’s PyMuPDF4LLM implementation. This evaluation can proceed independently of original attachment delivery. A conversion failure must never prevent downloading an otherwise valid original.
+Compare the [pdfplumber converter](../src/imap_mcp/convert.py) used by `get_attachment` with PyMuPDF4LLM. This evaluation can proceed independently of original attachment delivery. A conversion failure must never prevent downloading an otherwise valid original.
 
 1. Build synthetic PDFs covering multi-column text, invoices, financial statements, merged table cells, repeated page headers and footers, and pages that mix prose and tables. Record the expected reading order, headings, row labels, amounts and totals for each fixture.
 2. Run both converters on the same files. Check each output against the expected content. Record missing or duplicated text, reordered paragraphs and values assigned to the wrong row or column. Distinguish extraction errors from truncation at the 100,000-byte output limit.

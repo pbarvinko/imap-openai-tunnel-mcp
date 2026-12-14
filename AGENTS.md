@@ -34,6 +34,18 @@ Run all commands from the repository root:
 - **Log & error redaction:** Keep credentials in runtime configuration. Log only operational counts and stable failure reasons via `EventLogger`—never credentials, mailbox names, UIDs, search terms, email content, or raw exception text (`src/imap_mcp/server.py`, `src/imap_mcp/operational_logging.py`).
 - **Tool metadata:** Keep each tool’s description and schema focused on its own inputs, behavior, and outputs. Put cross-tool sequencing and untrusted-data guidance in the shared `MCPServer` `instructions` (`src/imap_mcp/server.py`).
 
+## Preserve implementation knowledge
+
+Before changing behavior, read the relevant decision and trace the named tests in [tests/test_search.py](tests/test_search.py).
+
+- For protocol handling, limits, moves or MCP behavior, consult [IMAP implementation decisions](docs/imap-implementation-knowledge.md).
+- For search, folder discovery and section fetching, consult [Yahoo IMAP compatibility](docs/yahoo-imap-compatibility.md).
+- For MIME parsing, previews and files, consult [mail content extraction](docs/mail-content-extraction.md) and [original attachment delivery](docs/download-original-attachments.md).
+
+When a new provider behavior or regression changes a decision, update the relevant guide with the symptom, observed evidence, trade-offs, remaining uncertainty and regression test. Preserve existing finding IDs. Use synthetic examples and keep real mailbox references, payloads and raw responses out of the repository.
+
+Distinguish local fixtures, direct provider checks, temporary handlers and deployed connector results. Follow [Yahoo live test scenarios](docs/yahoo-live-test-scenarios.md) for separate live verification.
+
 ## Boundaries and approval requirements
 
 - Run one IMAP account per server instance on a shared Docker loopback with zero host port mappings; do not bind `imap-mcp` to non-loopback interfaces.

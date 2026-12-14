@@ -3,12 +3,14 @@
 import re
 from dataclasses import dataclass
 from email import policy
+from email.message import EmailMessage
 from email.parser import BytesParser
 from typing import Literal
 
 from ..message import (
     AttachmentResult,
     AttachmentSummary,
+    DownloadedAttachment,
     EmailBody,
     MessageSummary,
     _snippet,
@@ -17,6 +19,7 @@ from ..message import (
     attachment_parts,
     attachment_summaries,
     message_body,
+    original_attachment,
 )
 from .connection import ImapError, ImapSettings, InvalidToolArguments, _connection
 from .mailboxes import _mailbox_argument, _select
@@ -135,21 +138,24 @@ def get_email_by_id(
     return EmailResult(result.mailbox, result.uid_validity, result.emails[0])
 
 
-def get_attachment(
+def _get_attachment_part(
     settings: ImapSettings,
     mailbox: str,
     uid_validity: int,
     uid: int,
     attachment_id: str,
-) -> AttachmentResult:
+    *,
+    nil_is_empty: bool = True,
+) -> EmailMessage:
     _validate_ids(uid_validity, [uid])
     if len(attachment_id) > 128 or not re.fullmatch(
         r"part:[1-9][0-9]*(?:\.[1-9][0-9]*)*", attachment_id
     ):
         raise InvalidToolArguments("Use the attachment ID from the message.")
     path = attachment_id.removeprefix("part:")
+    mailbox_argument = _mailbox_argument(mailbox)
     with _connection(settings) as client:
-        if _select(client, _mailbox_argument(mailbox)) != uid_validity:
+        if _select(client, mailbox_argument) != uid_validity:
             raise ImapError(
                 "The mailbox UIDVALIDITY changed. Search again.",
                 reason="stale_uid_validity",
@@ -163,7 +169,7 @@ def get_attachment(
                 raise ImapError(
                     "Attachment fetch failed.", reason="attachment_fetch_failed"
                 )
-            raw = _fetch_literals(data, [uid]).get(uid)
+            raw = _fetch_literals(data, [uid], nil_is_empty=nil_is_empty).get(uid)
             if raw is None:
                 raise ImapError("Attachment not found.", reason="not_found")
             if len(raw) > limit:
@@ -194,8 +200,48 @@ def get_attachment(
             )
             if part is None:
                 raise ImapError("Attachment not found.", reason="not_found")
+        return part
+    except ValueError, IndexError, TypeError, KeyError, RecursionError:
+        raise ImapError(
+            "Invalid attachment or MIME data.", reason="invalid_attachment"
+        ) from None
+
+
+def get_attachment(
+    settings: ImapSettings,
+    mailbox: str,
+    uid_validity: int,
+    uid: int,
+    attachment_id: str,
+) -> AttachmentResult:
+    part = _get_attachment_part(settings, mailbox, uid_validity, uid, attachment_id)
+    try:
         return attachment_content(attachment_id, part)
     except ValueError, IndexError, TypeError, KeyError, RecursionError:
         raise ImapError(
             "Invalid attachment or MIME data.", reason="invalid_attachment"
         ) from None
+
+
+def download_attachment(
+    settings: ImapSettings,
+    mailbox: str,
+    uid_validity: int,
+    uid: int,
+    attachment_id: str,
+) -> DownloadedAttachment:
+    part = _get_attachment_part(
+        settings, mailbox, uid_validity, uid, attachment_id, nil_is_empty=False
+    )
+    try:
+        result = original_attachment(part)
+    except ValueError, IndexError, TypeError, KeyError, RecursionError:
+        raise ImapError(
+            "Invalid or unsupported attachment or transfer encoding.",
+            reason="invalid_attachment",
+        ) from None
+    if len(result.payload) > 5 * 1024 * 1024:
+        raise ImapError(
+            "Attachment exceeds the 5 MiB download limit.", reason="too_large"
+        )
+    return result

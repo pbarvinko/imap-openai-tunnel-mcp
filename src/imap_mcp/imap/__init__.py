@@ -21,6 +21,7 @@ from .retrieval import EmailDetails as EmailDetails
 from .retrieval import EmailReadFailure as EmailReadFailure
 from .retrieval import EmailResult as EmailResult
 from .retrieval import bulk_get_emails_by_id as bulk_get_emails_by_id
+from .retrieval import download_attachment as download_attachment
 from .retrieval import get_attachment as get_attachment
 from .retrieval import get_email_by_id as get_email_by_id
 from .search import SearchFilters as SearchFilters

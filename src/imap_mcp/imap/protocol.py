@@ -9,7 +9,7 @@ MAX_UID = 4_294_967_295
 
 _UID = re.compile(rb"(?:[ (])UID ([0-9]+)(?=[ )])", re.IGNORECASE)
 _EMPTY_BODY = re.compile(
-    rb'BODY\[[^\]]*\](?:<[0-9]+>)?\s+(?:""|NIL)(?=[ )])', re.IGNORECASE
+    rb'BODY\[[^\]]*\](?:<[0-9]+>)?\s+(""|NIL)(?=[ )])', re.IGNORECASE
 )
 
 
@@ -24,13 +24,17 @@ def _parse_uid(raw: bytes) -> int:
     return int(raw)
 
 
-def _fetch_literals(data: list, requested: list[int]) -> dict[int, bytes]:
+def _fetch_literals(
+    data: list, requested: list[int], *, nil_is_empty: bool = True
+) -> dict[int, bytes]:
     fetched = {}
     entries = iter(data)
     requested_uids = set(requested)
     for entry in entries:
         if isinstance(entry, bytes):
-            if _EMPTY_BODY.search(entry):
+            if empty := _EMPTY_BODY.search(entry):
+                if not nil_is_empty and empty[1].upper() == b"NIL":
+                    continue
                 match = _UID.search(entry)
                 if match is None:
                     raise ImapError(

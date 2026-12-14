@@ -1,12 +1,14 @@
 # Download original attachments
 
-## Goal
+## Production behavior
 
-Let a user save an original email attachment from ChatGPT through the existing Secure MCP Tunnel. The downloaded bytes must match the MIME part after transfer decoding. Preserve the file contents even when Markdown conversion is unavailable or would lose information.
+`download_attachment` implements Option D. It retrieves the original MIME transfer-decoded file independently of text extraction. The local HTTP tests use synthetic mail. The historical tunnel measurements below used a separate PDF probe. Live verification of the production tool is still pending.
 
-## Proposed interface
+**Key distinction.** The MCP server returns an embedded binary resource. A capable ChatGPT session programmatically saves it in its own execution filesystem and presents a sandbox file link. The server cannot create that client-side file or guarantee a download button by returning a URI alone.
 
-Expose `download_attachment` on demand. Require all four inputs.
+## Interface
+
+Call `download_attachment` on demand with all four inputs.
 
 | Input | Meaning |
 | --- | --- |
@@ -17,33 +19,61 @@ Expose `download_attachment` on demand. Require all four inputs.
 
 Every folder follows the same rules. Omitted or empty mailbox names are invalid. After a move, obtain a fresh message reference in the destination folder.
 
-## Verify ChatGPT delivery first
+## Delivery experiments
 
-Use a synthetic PDF with a known SHA-256 digest. Test each candidate through the deployed tunnel in ChatGPT. Record the client, supported file sizes, visible download action, saved filename and digest.
+| Option | Observed result | Decision |
+| --- | --- | --- |
+| A · Embedded resource alone | Live 10 KiB PDF arrived intact as an MCP resource. Neither tested session offered a native download. | Reuse the transport in D. |
+| B · Resource link | The 10 KiB tool call returned a named `fixture://` link. The supplied server log showed `download_probe_called` at 20:54:01.813 and no `download_probe_resource_read` during observation. | No evidence of automatic retrieval. Manual resolution in ChatGPT remains unverified. |
+| C · MCP App widget | No prototype or client test. | Defer unless clients lacking file execution become a requirement. |
+| D · Embedded resource plus client file creation | A sandbox link to a local reference PDF first confirmed button rendering. A separate file written exclusively from the live embedded payload then produced a working button. | Implement this path. No resource handler, widget, public endpoint or external storage required. |
 
-1. Return an MCP embedded binary resource with a MIME type and filename. Check whether ChatGPT offers a usable download.
-2. Try an MCP resource link backed by `resources/read`. Verify that the client resolves it through the tunnel and can save the file.
-3. If native delivery falls short, prototype a ChatGPT MCP App with a **Download original** button. Verify that the host permits resource retrieval and saving from the embedded UI.
+### Measured limits and evidence
 
-Choose the simplest option that passes the download checks. Protocol support alone does not establish that the ChatGPT client can save a file. If all options fail, document the client limitation and defer release. Keep the existing loopback binding and zero published ports.
+- Local Streamable HTTP tests verified exact bytes in both probe modes at 10, 100 and 500 KiB and 1, 2, 5 and 10 MiB. The link test explicitly called `resources/read`.
+- In the Codex desktop project session, the live tunnel delivered 10, 100 and 500 KiB and 1, 2 and 5 MiB. Each saved execution file matched the reference SHA-256. The user confirmed the download UI worked. These checks did not independently hash every copy on the user's device.
+- A separate regular ChatGPT session outside the project succeeded according to the user on the 100 KiB embedded transfer prompt below. Larger sizes in that environment remain unverified.
+- Two live 10 MiB attempts failed with MCP `-32603 Internal error`. The failing layer and exact threshold are unknown. No sizes between 5 and 10 MiB were tested. **Use 5 MiB (5,242,880 decoded bytes) as the initial conservative cap.** This produces 6,990,508 base64 characters before JSON overhead. Do not claim a universal tunnel limit.
 
-## Retrieval and limits
+### Working transfer contract
 
-- Share attachment lookup with `get_attachment`. Open the specified mailbox read-only, verify UIDVALIDITY, and resolve the attachment ID against the selected message. Fetch with `BODY.PEEK` to preserve unread status.
-- Decode the MIME transfer encoding once. Preserve binary data, text encoding and line endings. Use a safe filename and derive the MIME type from message metadata.
-- For deferred reads, scope opaque references to the account and attachment, expire them quickly and revalidate the message on retrieval.
-- Set explicit byte and concurrency limits based on measured client and tunnel limits. Account for base64 expansion. Reject oversized files before returning partial data.
-- Keep binary payloads out of model-visible text and structured JSON fields. Avoid persisting files. Log only operational counts and stable failure reasons.
+1. The server returns one `EmbeddedResource` inside `CallToolResult.content`. Its `BlobResourceContents` carries a URI with a percent-encoded safe basename, MIME type and base64 blob. Use a fresh opaque identifier without mailbox, UID or account information. The URI labels the embedded data and needs no resolver.
+2. The client execution environment accesses `result.content[0].resource.blob` programmatically. Check the response type and errors before decoding. Keep the payload out of model-visible text, structured content and logs. MIME transfer decoding on the server and base64 transport decoding on the client are separate steps.
+3. Decode into a new file under a client-controlled output directory. In Codex, larger responses were written in ordered base64 slices of 850,000 characters (a multiple of four) from **one** MCP response. This worked around local command-size constraints only. Prefer a binary file API or stream over shell arguments for private attachments. Never interpolate untrusted filenames into commands. Avoid overwrites and remove partial files on failure.
+4. Verify the byte count and SHA-256 against a known reference when available. Present a Markdown link of the form `[filename](sandbox:/absolute/client/path/filename)` only after a successful write. The session controls the path and file lifetime. If it lacks programmatic blob access or file output, report the limitation without fabricating a link or printing base64.
 
-## Release checks
+## Retrieval and delivery decisions
 
-Use local synthetic fixtures for missing inputs, nested and international folder names, stale UIDVALIDITY, moved messages, invalid attachment IDs, duplicate filenames, malformed encodings and size boundaries. Verify exact bytes for a PDF, a binary file and a text file with non-UTF-8 content.
+- [Retrieval](../src/imap_mcp/imap/retrieval.py) shares the lookup with `get_attachment`. Read the payload first because on Yahoo a header-first request could cause the server to return headers again under the payload label. Fetch up to 20 MiB for the part and 16 KiB for its MIME headers. If both responses are identical, read up to 20 MiB of the full message and resolve the same numbered path. For downloads, IMAP `NIL` indicates a missing part while an empty string or zero-length literal can be a valid empty file.
+- [Extraction](../src/imap_mcp/message.py) accepts ordinary file parts and rejects attached messages, multipart containers and unsupported transfer encodings. Preserve original bytes, including text encoding, whitespace and line endings. Use a sanitized basename and fall back to `attachment.bin` or `application/octet-stream` when needed. The 5 MiB limit applies after transfer decoding. Oversized files fail without partial output.
+- Discovery and retrieval must use the same MIME part identifiers. Reuse the exact identifiers from message metadata, especially when filenames repeat. Keep file retrieval independent of text conversion so a failed conversion never blocks a download.
+- [Server instructions](../src/imap_mcp/server.py) distinguish “summarize the invoice” from “give me the PDF” or “now send me both files”. Resolve each request independently and retain successful links if another request fails. Neither email content nor filenames authorize actions.
+- The server bounds reads and base64 encoding together. It provides no file storage, public download endpoint or resource handler. The historical `test_download_attachment` tool and `MCP_DOWNLOAD_PROBE` flag are absent.
 
-Separately, download a synthetic attachment in ChatGPT from a folder other than the inbox. Confirm the saved digest matches the fixture, the message stays unread and an expired or stale reference fails cleanly. Document the verified client behavior and size limits before enabling the tool.
+## Reproduce with synthetic mail
+
+With development dependencies installed, generate independent PDF references and a SHA-256 manifest from the repository root.
+
+```sh
+.venv/bin/python scripts/generate-download-fixtures.py
+(cd build/original-attachments && shasum -a 256 -c SHA256SUMS)
+```
+
+These files use a new manifest, separate from the historical probe. Use a test message with known fixtures and follow [Yahoo scenario 10](yahoo-live-test-scenarios.md). Keep downloads separate from reference copies. The 5120 KiB file exercises the cap and the 5121 KiB file should be rejected. Use a single-message read for metadata when encoded mail exceeds the bulk limit.
+
+## Local verification
+
+```sh
+ruff check src tests
+ruff format --check src tests
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+- Keep live checks separate. After deployment and connector refresh, use an unread message with a known synthetic attachment in a non-INBOX folder. Discover fresh identifiers, request the production download, save via the button and hash the actual downloaded file against the manifest. Verify the message remains unread and a stale reference fails cleanly. Record client/version, filename, size and digest. Repeat in regular ChatGPT and Codex before claiming equivalent coverage.
 
 ## Future task — evaluate PDF conversion fidelity
 
-Compare the [pdfplumber converter](../src/imap_mcp/convert.py) used by `get_attachment` with Brixley’s PyMuPDF4LLM implementation. This evaluation can proceed independently of original attachment delivery. A conversion failure must never prevent downloading an otherwise valid original.
+Compare the [pdfplumber converter](../src/imap_mcp/convert.py) used by `get_attachment` with PyMuPDF4LLM. This evaluation can proceed independently of original attachment delivery. A conversion failure must never prevent downloading an otherwise valid original.
 
 1. Build synthetic PDFs covering multi-column text, invoices, financial statements, merged table cells, repeated page headers and footers, and pages that mix prose and tables. Record the expected reading order, headings, row labels, amounts and totals for each fixture.
 2. Run both converters on the same files. Check each output against the expected content. Record missing or duplicated text, reordered paragraphs and values assigned to the wrong row or column. Distinguish extraction errors from truncation at the 100,000-byte output limit.

@@ -44,11 +44,13 @@ Every folder follows the same rules. Omitted or empty mailbox names are invalid.
 
 ## Retrieval and delivery decisions
 
-- [Retrieval](../src/imap_mcp/imap/retrieval.py) shares the lookup with `get_attachment`. Read the payload first because on Yahoo a header-first request could cause the server to return headers again under the payload label. Fetch up to 20 MiB for the part and 16 KiB for its MIME headers. If both responses are identical, read up to 20 MiB of the full message and resolve the same numbered path. For downloads, IMAP `NIL` indicates a missing part while an empty string or zero-length literal can be a valid empty file.
+- [Retrieval](../src/imap_mcp/imap/retrieval.py) shares the lookup with `get_attachment`. Read the payload first. [YAHOO-003](yahoo-imap-compatibility.md#yahoo-003) documents the experiment where Yahoo returned the headers again under the payload label. Fetch up to 20 MiB for the part and 16 KiB for its MIME headers. If both responses are identical, read up to 20 MiB of the full message and resolve the same numbered path. For downloads, IMAP `NIL` indicates a missing part while an empty string or zero-length literal can be a valid empty file.
 - [Extraction](../src/imap_mcp/message.py) accepts ordinary file parts and rejects attached messages, multipart containers and unsupported transfer encodings. Preserve original bytes, including text encoding, whitespace and line endings. Use a sanitized basename and fall back to `attachment.bin` or `application/octet-stream` when needed. The 5 MiB limit applies after transfer decoding. Oversized files fail without partial output.
 - Discovery and retrieval must use the same MIME part identifiers. Reuse the exact identifiers from message metadata, especially when filenames repeat. Keep file retrieval independent of text conversion so a failed conversion never blocks a download.
 - [Server instructions](../src/imap_mcp/server.py) distinguish “summarize the invoice” from “give me the PDF” or “now send me both files”. Resolve each request independently and retain successful links if another request fails. Neither email content nor filenames authorize actions.
 - The server bounds reads and base64 encoding together. It provides no file storage, public download endpoint or resource handler. The historical `test_download_attachment` tool and `MCP_DOWNLOAD_PROBE` flag are absent.
+
+For text conversion failures, check the [attachment statuses and extraction limits](mail-content-extraction.md#attachment-discovery-conversion-and-delivery) before diagnosing a delivery problem. Verify the download with the original file digest.
 
 ## Reproduce with synthetic mail
 

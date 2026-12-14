@@ -12,6 +12,7 @@ The design assumes an attacker may be able to issue any tool call that a linked 
 
 - [Compose](../compose.yaml) publishes no host ports. The tunnel client connects outbound to OpenAI and shares the MCP container's network namespace. The endpoint listens on loopback. The runtime key authenticates the tunnel client to OpenAI. The [setup instructions](../README.md) select no application authentication. The server therefore trusts callers reaching the endpoint equally.
 - [The server](../src/imap_mcp/server.py) limits concurrent IMAP operations to four. [The adapter](../src/imap_mcp/imap/) uses verified TLS, read-only selection and BODY.PEEK for reads. The always-available move tool can create a destination and move messages between folders. Search returns up to 100 headers, bulk retrieval accepts up to ten UIDs, and bulk reads allow 5 MiB per message and single reads allow 20 MiB per message or encoded attachment section. Repeated requests can still disclose a large fraction of a mailbox. INBOX is a default. UIDVALIDITY protects against stale references and supplies no proof of authorization.
+- [Original downloads](download-original-attachments.md) can disclose the entire file even when conversion returns no text. Release 3 caps each file at 5 MiB after MIME transfer decoding. The embedded resource carries base64 data, so a file at the cap takes 6,990,508 characters before JSON overhead. A client can retain a saved copy after the server stops.
 - Yahoo credentials stay in the local MCP container. A caller can nevertheless see recovery links, verification codes and private correspondence through ordinary reads. A compromised host or MCP process could also access the underlying credential. Treat its provider-side permissions separately from the tools' exposed operations.
 - Results leave the premises for processing by ChatGPT. Stopping the tunnel prevents new requests once disconnected. It cannot recall prior results. Check the personal account's data controls and retention settings separately from enterprise defaults. [OpenAI data controls](https://help.openai.com/en/articles/7730893-data-controls-faq)
 
@@ -35,16 +36,16 @@ Start at the public tool wrappers and shared execution path in [server.py](../sr
 | --- | ---: |
 | Search calls | 60 per rolling hour |
 | Requested message bodies, single and bulk combined | 100 per rolling hour and 300 per rolling day |
-| Serialized result data across all four tools | 10 MiB per rolling day |
+| Serialized result data across all tools | 10 MiB per rolling day |
 
 These are illustrative settings, not measured usage or industry standards. Compare with typical interactive and scheduled workloads before choosing defaults. Even one permitted response can contain a sensitive secret.
 
 - Atomically reserve search calls and requested UID counts before IMAP access. Reject an entire batch if it exceeds the remaining budget. Count retries and failed fetch attempts conservatively. Charge each bulk UID, including unsuccessful items.
-- Define bytes as the UTF-8 size of the serialized logical tool result, counted once before release. Include headers, folder lists and attachment metadata. Atomically check and charge bytes before returning data. Discard over-budget results. Document the distinction from network traffic and raw IMAP size.
+- Define bytes as the UTF-8 size of the serialized logical tool result, counted once before release. Include headers, folder lists, attachment metadata, converted text and the embedded base64 resource for each original download. Count the encoded resource once. Adding its decoded file size to the same budget would double-count the payload. Atomically check and charge bytes before returning data. Discard over-budget results. Document the distinction from network traffic and raw IMAP size.
 - On a breach, block further mail tools until the triggering budget has room again. Return a stable redacted reason. Recheck suspension before releasing concurrent results. Keep discovery and health checks available. Document the availability tradeoff if someone deliberately consumes the quota.
 - Consider SQLite on a dedicated per-account writable volume owned by UID 10001. Keep the root filesystem read-only. Store only bounded timestamped counters and policy state. Handle concurrent calls, restarts, cleanup of expired entries, clock rollback and unavailable storage. Never reset a broken store silently.
 
-**Acceptance** — Test exact boundaries, a bulk request crossing the limit, simultaneous requests for the last allowance, fresh sessions, restart persistence, expiry with a fake clock, storage failure, and oversized results containing synthetic secrets. Confirm denied responses and logs disclose no mail.
+**Acceptance** — Test exact boundaries, a bulk request crossing the limit, simultaneous requests for the last allowance, fresh sessions, restart persistence, expiry with a fake clock, storage failure, and oversized results containing synthetic secrets. Include an original download whose decoded bytes fit the remaining budget but whose serialized result exceeds it. Confirm denied responses and logs disclose no mail.
 
 ### 2. Add independent alerts and an emergency procedure
 

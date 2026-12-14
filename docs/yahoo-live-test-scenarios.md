@@ -9,6 +9,8 @@ These read-only scenarios reproduce checks exercised through the Yahoo IMAP MCP 
 - Run calls sequentially with at least 10 seconds between them. Use a search limit of five and bulk-fetch two messages. Reuse earlier results and use a 20-call budget for a normal run. One MCP call can issue multiple IMAP commands. Run fix verification separately if the budget is exhausted.
 - Stop at the first unexpected error or failed assertion, including throttling or a read-state change. The deliberate stale UIDVALIDITY rejection is an expected result. Record unavailable fixtures as blocked. Skip write tools and avoid automatic retries.
 
+Use the optional variants below in separate targeted runs if needed. Keep the same spacing, budget and stop conditions. Record whether the check used a direct provider connection, a temporary handler or the deployed connector. See [verification levels](imap-implementation-knowledge.md#how-to-verify-a-change).
+
 ## Scenarios
 
 ### 1. Discover mailboxes and establish connectivity
@@ -22,6 +24,8 @@ Call `list_mailboxes({})`. Verify that the result contains selectable mailboxes 
 - Repeat with the same sender and a known `since` and `before` interval. Verify that the expected in-range fixture appears. This covers the positive combined filter case.
 - Search with `subject` set to the known multi-word phrase. Verify that returned subjects contain the phrase and the fixture UID appears.
 - Search with `text` set to a phrase verified in the fixture body and absent from its subject. Verify that the fixture UID appears.
+
+Optional sender check. Use a known sending domain in `sender`. For an unknown domain, use the synthetic brand name in `text` and inspect the returned sender. A mere mention can match. See [YAHOO-002](yahoo-imap-compatibility.md#yahoo-002).
 
 ### 3. Search a second folder
 
@@ -39,9 +43,13 @@ Call `search_mail` with the discovered Sent folder and `limit: 5`. Verify the re
 
 Fetch a known multipart message with `get_email_by_id`. Verify the selected representation contains the expected readable text. For a fixture containing `List-Id`, `List-Unsubscribe`, and `Feedback-ID`, verify the corresponding entries in `bulk_headers` on individual retrieval. Record which headers search exposes separately.
 
+For [body selection](mail-content-extraction.md#body-selection), compare a readable plain alternative with a second fixture containing CSS-heavy plain text and useful HTML. Expect plain text for the first and Markdown for the second. Include a mixed message whose primary HTML precedes a plain footer. Verify the footer does not displace the main body. Compare any available list headers across search, single and bulk reads.
+
 ### 6. Extract text from a PDF attachment
 
 Use `get_email_by_id` or the previously captured bulk response to verify the fixture attachment's filename, MIME type and size. Pass the reported `attachment_id` and the message reference to `get_attachment`. Expect `status: "ok"`, nonempty extracted text containing the known marker, and no truncation for the small fixture. Verify that attachment metadata identifies the same PDF. A previous regression returned `conversion_failed` with empty content.
+
+If the tool returns a structured result, check its status even when the call completed. For `decoding_failed`, check the [section order regression](yahoo-imap-compatibility.md#yahoo-003) before investigating the converter. For `conversion_failed`, check the conversion process and limits.
 
 ### 7. Search Ukrainian subject and body text
 
@@ -52,15 +60,25 @@ Locate and retrieve the fixture using an ASCII sender and known date if its UID 
 
 A previous regression rejected Cyrillic input with `INVALID_ARGUMENT` and a message about `UTF8=ACCEPT`.
 
+Yahoo accepted [UTF-8 search literals](yahoo-imap-compatibility.md#yahoo-004) without session-wide UTF-8 support. As an optional combined filter check, repeat the subject search with the known ASCII sender and date. Expect the same UID. Check exact literal serialization locally.
+
 ### 8. Verify HTML search previews and retrieval consistency
 
 Search for a phrase that returns the HTML fixture. Verify that its snippet includes meaningful message text, respects the 300-character limit, and has no stray quoted-printable markers, layout table separators or malformed tracking links. Call `get_email_by_id` for the same UID. Check that the message identity matches, the tested fixture's two snippets match, and the preview reflects the full body.
 
-Record any `snippet: null` for a message that produces a populated snippet on individual retrieval. The response schema allows null. This discrepancy was observed in live runs and remains an open observation.
+Use a working message as a control. Choose fixtures with readable content inside the 32 KiB preview window and check these cases separately.
+
+| Fixture | Expected result |
+| --- | --- |
+| Newsletter with nested layout tables and navigation links | The snippet reaches the article and keeps meaningful values and link labels. |
+| Quoted-printable HTML with encoded whitespace and links | Text and links decode cleanly. Check [YAHOO-005](yahoo-imap-compatibility.md#yahoo-005) if raw escapes appear. |
+| Multipart alternative with a folded outer boundary and readable plain part | The snippet is populated and matches the individual read. Repeat with an alternative nested in a mixed message. |
+
+The missing-boundary regression was fixed and verified against live Yahoo search results. [YAHOO-006](yahoo-imap-compatibility.md#yahoo-006) records the comparison. A null snippet remains valid when the available bytes contain no usable body. Record unexpected differences and check actual selected headers and preview windows before increasing limits.
 
 ### 9. Reject a stale UIDVALIDITY
 
-Call `get_email_by_id` for a known fixture UID using the correct mailbox and a different positive `uid_validity`. Expect `INVALID_ARGUMENT`, guidance to search the mailbox again, and no message content.
+Call `get_email_by_id` for a known fixture UID using the correct mailbox and a different positive `uid_validity`. Expect rejection with guidance to search the mailbox again and no message content. The adapter reason is `stale_uid_validity`. Record the client label separately. Some clients have displayed `INVALID_ARGUMENT`.
 
 ### 10. Download original files (pending live validation)
 

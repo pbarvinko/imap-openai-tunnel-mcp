@@ -169,6 +169,15 @@ scripts/build-and-push-image.sh --resume v1
 
 GHCR creates the package as private on first push. To enable anonymous pulls, open the package's settings and set its visibility to **Public**. GitHub makes this a permanent change. The image contains the server code, and deployments supply their own IMAP and tunnel credentials at runtime. See [GHCR publishing](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) and [package visibility](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
 
+## Maintainer guides
+
+- [IMAP implementation decisions](docs/imap-implementation-knowledge.md) cover message identity, read limits, move outcomes and verification.
+- [Yahoo IMAP compatibility](docs/yahoo-imap-compatibility.md) connects observed failures to protocol workarounds and regression tests.
+- [Mail content extraction](docs/mail-content-extraction.md) explains MIME selection, preview quality and conversion.
+- [Original attachment delivery](docs/download-original-attachments.md) records transfer experiments, size limits and client requirements.
+- [Yahoo live test scenarios](docs/yahoo-live-test-scenarios.md) describe read-only checks with synthetic fixtures.
+- [Security hardening](docs/security-hardening.md) separates current trust boundaries from proposed controls.
+
 ## Contributing
 
 Contributions are welcome. Keep these guidelines in mind when opening a pull request:

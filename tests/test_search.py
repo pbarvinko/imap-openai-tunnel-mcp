@@ -21,6 +21,7 @@ from imap_mcp.imap import (
     InvalidToolArguments,
     SearchFilters,
     bulk_get_emails_by_id,
+    download_attachment,
     get_attachment,
     get_email_by_id,
     list_mailboxes,
@@ -532,6 +533,14 @@ class ImapSearchTests(unittest.TestCase):
             self.read_part("application/pdf", b"bad").status, "conversion_failed"
         )
 
+        self.assertEqual(
+            self.download_part(
+                b"bad",
+                b"Content-Disposition: attachment\r\nContent-Type: application/pdf",
+            ).payload,
+            b"bad",
+        )
+
     def test_duplicate_mime_headers_recover_only_requested_part(self):
         message = EmailMessage(policy=policy.SMTP)
         message.set_content("private body")
@@ -561,6 +570,12 @@ class ImapSearchTests(unittest.TestCase):
         )
         self.client.select.assert_called_once_with('"INBOX"', readonly=True)
 
+        duplicate(message.as_bytes())
+        self.assertEqual(
+            download_attachment(SETTINGS, "INBOX", 42, 9, "part:2").payload,
+            b"requested\r\n",
+        )
+
         duplicate(PLAIN_EMAIL)
         with self.assertRaises(ImapError) as error:
             get_attachment(SETTINGS, "INBOX", 42, 9, "part:2")
@@ -572,6 +587,179 @@ class ImapSearchTests(unittest.TestCase):
             self.assertRaises(ImapError) as error,
         ):
             get_attachment(SETTINGS, "INBOX", 42, 9, "part:2")
+        self.assertEqual(error.exception.reason, "too_large")
+
+    def download_part(self, payload, headers=b"Content-Disposition: attachment"):
+        self.client.uid.side_effect = [
+            ("OK", [(b"1 (UID 9 BODY[2.1] {20}", payload), b")"]),
+            ("OK", [(b"1 (UID 9 BODY[2.1.MIME] {50}", headers), b")"]),
+        ]
+        return download_attachment(SETTINGS, "Travel/Trips", 42, 9, "part:2.1")
+
+    def test_download_discovered_attachment(self):
+        message = EmailMessage(policy=policy.SMTP)
+        message.set_content("private")
+        nested = EmailMessage()
+        nested.make_mixed()
+        data = bytes(range(256)) + b"\r\n"
+        for payload in (b"other", data):
+            nested.add_attachment(
+                payload,
+                maintype="application",
+                subtype="octet-stream",
+                filename="звіт.bin",
+            )
+        message.make_mixed()
+        message.attach(nested)
+        headers, body = (
+            nested.get_payload(1).as_bytes(policy=policy.SMTP).split(b"\r\n\r\n", 1)
+        )
+        for bulk in (False, True):
+            self.client.uid.side_effect = [
+                ("OK", [(b"1 (UID 9 BODY[] {900}", message.as_bytes()), b")"]),
+                ("OK", [(b"1 (UID 9 BODY[2.2] {300}", body), b")"]),
+                ("OK", [(b"1 (UID 9 BODY[2.2.MIME] {100}", headers), b")"]),
+            ]
+            folder = "Travel/日本"
+            if bulk:
+                result = bulk_get_emails_by_id(SETTINGS, folder, 42, [9])
+                email = result.emails[0]
+            else:
+                result = get_email_by_id(SETTINGS, folder, 42, 9)
+                email = result.email
+            item = email.attachments[1]
+            file = download_attachment(
+                SETTINGS,
+                result.mailbox,
+                result.uid_validity,
+                email.uid,
+                item.attachment_id,
+            )
+            self.assertEqual((file.payload, file.filename), (data, "звіт.bin"))
+            self.assertEqual(item.size, len(file.payload))
+            self.client.select.assert_called_with('"Travel/&ZeVnLA-"', readonly=True)
+            self.assertEqual(
+                [call.args for call in self.client.uid.call_args_list[-2:]],
+                [
+                    ("FETCH", "9", "(UID BODY.PEEK[2.2]<0.20971521>)"),
+                    ("FETCH", "9", "(UID BODY.PEEK[2.2.MIME]<0.16385>)"),
+                ],
+            )
+
+    def test_download_fidelity_and_metadata(self):
+        for encoding, raw in [
+            (b"binary", b" \xff\r\n "),
+            (b"8bit", b" \xff\r\n "),
+            (b"quoted-printable", b" =FF=\r\n\r\n=20"),
+        ]:
+            file = self.download_part(
+                raw,
+                b'Content-Type: text/plain; charset=iso-8859-1; name="../private.txt"\r\nContent-Transfer-Encoding: '
+                + encoding,
+            )
+            self.assertEqual(
+                (file.payload, file.filename, file.mime_type),
+                (b" \xff\r\n ", "private.txt", "text/plain"),
+            )
+        file = self.download_part(
+            b"secret",
+            b'Content-Type: broken\r\nContent-Disposition: inline; filename="..\\\\folder\\\\name.bin"',
+        )
+        self.assertEqual(
+            (file.filename, file.mime_type), ("name.bin", "application/octet-stream")
+        )
+        self.assertNotIn("secret", repr(file))
+        self.assertEqual(self.download_part(b"").filename, "attachment.bin")
+        self.assertEqual(
+            self.download_part(
+                b"x", b'Content-Disposition: attachment; filename=".."'
+            ).filename,
+            "attachment.bin",
+        )
+        self.assertEqual(
+            self.download_part(
+                b"x", b'Content-Disposition: attachment; filename="a\x01b"'
+            ).filename,
+            "a_b",
+        )
+        long_name = self.download_part(
+            b"x", b'Content-Disposition: attachment; filename="' + b"a" * 300 + b'.pdf"'
+        ).filename
+        self.assertLessEqual(len(long_name.encode()), 200)
+        self.assertTrue(long_name.endswith(".pdf"))
+
+    def test_download_invalid_parts(self):
+        for headers, payload in [
+            (b"Content-Type: text/plain", b"body"),
+            (
+                b"Content-Disposition: attachment\r\nContent-Type: message/rfc822",
+                b"Subject: hi\r\n\r\n",
+            ),
+            (
+                b"Content-Disposition: attachment\r\nContent-Type: multipart/mixed",
+                b"abc",
+            ),
+            *(
+                (
+                    b"Content-Disposition: attachment\r\nContent-Transfer-Encoding: "
+                    + cte,
+                    raw,
+                )
+                for cte, raw in [
+                    (b"base64", b"abcd!!!!"),
+                    (b"base64", b"abc"),
+                    (b"base64", b"AA==AAAA"),
+                    (b"quoted-printable", b"abc=XY"),
+                    (b"unknown", b"abc"),
+                    (b"7bit", b"\xff"),
+                    (b"", b"abc"),
+                ]
+            ),
+        ]:
+            with (
+                self.subTest(headers=headers, payload=payload),
+                self.assertRaises(ImapError) as error,
+            ):
+                self.download_part(payload, headers)
+            self.assertEqual(error.exception.reason, "invalid_attachment")
+
+    def test_download_missing_and_empty(self):
+        for folder, part in [
+            ("", "part:1"),
+            ("Saved", "part:0"),
+            ("Saved", ""),
+            ("Saved", "part:2] FLAGS"),
+        ]:
+            with self.assertRaises(InvalidToolArguments):
+                download_attachment(SETTINGS, folder, 42, 9, part)
+        with self.assertRaises(ImapError) as error:
+            download_attachment(SETTINGS, "Saved", 41, 9, "part:2")
+        self.assertEqual(error.exception.reason, "stale_uid_validity")
+        self.client.uid.assert_not_called()
+        for missing in [[None], [b"1 (UID 9 BODY[2] NIL)"]]:
+            self.client.uid.side_effect = [("OK", missing)]
+            with self.assertRaises(ImapError) as error:
+                download_attachment(SETTINGS, "Saved", 42, 9, "part:2")
+            self.assertEqual(error.exception.reason, "not_found")
+        self.client.uid.side_effect = [
+            ("OK", [b'1 (UID 9 BODY[2] "")']),
+            (
+                "OK",
+                [
+                    (b"1 (UID 9 BODY[2.MIME] {40}", b"Content-Disposition: attachment"),
+                    b")",
+                ],
+            ),
+        ]
+        self.assertEqual(
+            download_attachment(SETTINGS, "Saved", 42, 9, "part:2").payload, b""
+        )
+
+    def test_download_limit(self):
+        limit = 5 * 1024 * 1024
+        self.assertEqual(len(self.download_part(b"x" * (limit - 1)).payload), limit - 1)
+        with self.assertRaises(ImapError) as error:
+            self.download_part(b"x" * (limit + 1))
         self.assertEqual(error.exception.reason, "too_large")
 
     def test_pdf_attachment(self):
@@ -602,6 +790,13 @@ class ImapSearchTests(unittest.TestCase):
         page.replace_contents(stream)
         output = BytesIO()
         writer.write(output)
+        self.assertEqual(
+            self.download_part(
+                output.getvalue(),
+                b"Content-Disposition: attachment\r\nContent-Type: application/pdf",
+            ).payload,
+            output.getvalue(),
+        )
         result = self.read_part(
             "application/pdf\r\nContent-Transfer-Encoding: base64",
             base64.b64encode(output.getvalue()),
@@ -948,6 +1143,7 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                     "get_email_by_id",
                     "bulk_get_emails_by_id",
                     "get_attachment",
+                    "download_attachment",
                     "move_message",
                 },
             )
@@ -955,12 +1151,19 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     tool["annotations"]["readOnlyHint"], tool["name"] != "move_message"
                 )
-                if tool["name"] in {"move_message", "get_attachment"}:
+                if tool["name"] in {
+                    "move_message",
+                    "get_attachment",
+                    "download_attachment",
+                }:
                     self.assertCountEqual(
                         tool["inputSchema"]["required"],
                         tool["inputSchema"]["properties"],
                     )
-                self.assertIn("outputSchema", tool)
+                if tool["name"] == "download_attachment":
+                    self.assertNotIn("outputSchema", tool)
+                else:
+                    self.assertIn("outputSchema", tool)
             with patch("imap_mcp.imap.connection.imaplib.IMAP4_SSL") as factory:
                 mailbox = factory.return_value
                 mailbox.list.return_value = (
@@ -1088,6 +1291,82 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     attachment["structuredContent"]["status"], "decoding_failed"
                 )
+                args = {
+                    "mailbox": "INBOX",
+                    "uid_validity": 42,
+                    "uid": 9,
+                    "attachment_id": "part:2",
+                }
+
+                async def download(arguments):
+                    return await rpc(
+                        "tools/call",
+                        {"name": "download_attachment", "arguments": arguments},
+                    )
+
+                for missing in args:
+                    self.assertTrue(
+                        (
+                            await download(
+                                {k: v for k, v in args.items() if k != missing}
+                            )
+                        )["isError"]
+                    )
+                self.assertTrue((await download(dict(args, mailbox="")))["isError"])
+                mailbox.uid.side_effect = [
+                    ("OK", [(b"1 (UID 9 BODY[2] {1}", b"A"), b")"]),
+                    ("OK", [(b"1 (UID 9 BODY[2.MIME] {100}", headers), b")"]),
+                ]
+                rejected = await download(args)
+                self.assertTrue(rejected["isError"])
+                self.assertEqual(
+                    [item["type"] for item in rejected["content"]], ["text"]
+                )
+                mailbox.uid.side_effect = [
+                    ("OK", [(b"1 (UID 9 BODY[2] {5242881}", b"x" * 5242881), b")"]),
+                    (
+                        "OK",
+                        [
+                            (
+                                b"1 (UID 9 BODY[2.MIME] {40}",
+                                b"Content-Disposition: attachment",
+                            ),
+                            b")",
+                        ],
+                    ),
+                ]
+                oversized = await download(args)
+                self.assertTrue(oversized["isError"])
+                self.assertNotIn("structuredContent", oversized)
+                (failure,) = oversized["content"]
+                self.assertEqual(failure["type"], "text")
+                self.assertIn("5 MiB", failure["text"])
+                uris = set()
+                for original in (b"private binary", bytes(range(256)) * 20480, b""):
+                    mailbox.uid.side_effect = [
+                        (
+                            "OK",
+                            [
+                                (b"1 (UID 9 BODY[2] {1}", base64.b64encode(original)),
+                                b")",
+                            ],
+                        ),
+                        ("OK", [(b"1 (UID 9 BODY[2.MIME] {100}", headers), b")"]),
+                    ]
+                    response = await download(args)
+                    self.assertNotIn("structuredContent", response)
+                    (block,) = response["content"]
+                    self.assertEqual(block["type"], "resource")
+                    resource = block["resource"]
+                    self.assertEqual(resource["mimeType"], "application/pdf")
+                    self.assertRegex(
+                        resource["uri"], r"^attachment://[0-9a-f]{32}/private\.pdf$"
+                    )
+                    uris.add(resource["uri"])
+                    self.assertTrue(
+                        base64.b64decode(resource["blob"], validate=True) == original
+                    )
+                self.assertEqual(len(uris), 3)
                 mailbox.login.side_effect = imaplib.IMAP4.error(
                     "private login response"
                 )
@@ -1131,6 +1410,8 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
             {event["reason"] for event in finished if "reason" in event},
             {
                 "authentication_failed",
+                "invalid_attachment",
+                "too_large",
                 "search_charset_unsupported",
                 "unexpected_error",
             },
@@ -1143,6 +1424,8 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
         log_text = "\n".join(captured.output)
         self.assertNotIn("private.pdf", log_text)
         for secret in (
+            "private binary",
+            base64.b64encode(b"private binary").decode(),
             "private query",
             "Приватний",
             "private rejection",
@@ -1165,7 +1448,7 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
         max_active = 0
         lock = threading.Lock()
 
-        def slow_list():
+        def slow_operation():
             nonlocal active, max_active
             with lock:
                 active += 1
@@ -1173,7 +1456,14 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
             time.sleep(0.05)
             with lock:
                 active -= 1
+
+        def slow_list():
+            slow_operation()
             return "OK", [b'() "/" INBOX']
+
+        def slow_encode(data):
+            slow_operation()
+            return base64.b64encode(data)
 
         transport = httpx2.ASGITransport(app=app)
         async with (
@@ -1201,8 +1491,24 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
             ).json()["result"]
             http.headers["MCP-Protocol-Version"] = init["protocolVersion"]
 
-            with patch("imap_mcp.imap.connection.imaplib.IMAP4_SSL") as factory:
-                factory.return_value.list.side_effect = slow_list
+            with (
+                patch("imap_mcp.imap.connection.imaplib.IMAP4_SSL") as factory,
+                patch("imap_mcp.server.b64encode", side_effect=slow_encode) as encode,
+            ):
+                client = factory.return_value
+                client.select.return_value = "OK", [b"3"]
+                client.response.return_value = "UIDVALIDITY", [b"42"]
+
+                def fetch(command, uid, query):
+                    data = (
+                        b"Content-Disposition: attachment"
+                        if ".MIME" in query
+                        else b"file"
+                    )
+                    return "OK", [(b"1 (UID 9 BODY[2] {4}", data), b")"]
+
+                client.uid.side_effect = fetch
+                client.list.side_effect = slow_list
                 responses = await asyncio.gather(
                     *(
                         http.post(
@@ -1211,13 +1517,30 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                                 "jsonrpc": "2.0",
                                 "id": idx,
                                 "method": "tools/call",
-                                "params": {"name": "list_mailboxes", "arguments": {}},
+                                "params": {"name": "list_mailboxes", "arguments": {}}
+                                if idx % 2
+                                else {
+                                    "name": "download_attachment",
+                                    "arguments": {
+                                        "mailbox": "INBOX",
+                                        "uid_validity": 42,
+                                        "uid": 9,
+                                        "attachment_id": "part:2",
+                                    },
+                                },
                             },
                         )
-                        for idx in range(2, 6)
+                        for idx in range(2, 10)
                     )
                 )
             self.assertTrue(all(response.status_code == 200 for response in responses))
+            self.assertEqual(encode.call_count, 4)
+            self.assertTrue(
+                all(
+                    not response.json()["result"].get("isError")
+                    for response in responses
+                )
+            )
             self.assertLessEqual(max_active, 2)
 
 

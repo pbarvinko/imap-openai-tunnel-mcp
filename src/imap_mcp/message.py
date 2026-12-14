@@ -3,6 +3,7 @@
 import re
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Iterator
 from dataclasses import dataclass
 from email.message import EmailMessage
@@ -335,3 +336,78 @@ def attachment_content(attachment_id: str, part: EmailMessage) -> AttachmentResu
         else "text",
         len(payload) > MAX_OUTPUT_BYTES,
     )
+
+
+@dataclass(frozen=True, repr=False)
+class DownloadedAttachment:
+    filename: str
+    mime_type: str
+    payload: bytes
+
+
+def _download_filename(value: str | None) -> str:
+    name = (value or "").replace("\\", "/").split("/")[-1]
+    name = "".join(
+        "_"
+        if char in '<>:"|?*' or unicodedata.category(char) in {"Cc", "Cf", "Cs"}
+        else char
+        for char in name
+    ).strip(" .")
+    if not name or re.fullmatch(
+        r"(?i:con|prn|aux|nul|com[1-9]|lpt[1-9])", name.split(".")[0]
+    ):
+        return "attachment.bin"
+    suffix = Path(name).suffix
+    if len(suffix.encode()) > 32:
+        suffix = ""
+    stem = (
+        name.removesuffix(suffix)
+        .encode()[: 200 - len(suffix.encode())]
+        .decode(errors="ignore")
+    )
+    return stem + suffix
+
+
+def original_attachment(part: EmailMessage) -> DownloadedAttachment:
+    """Decode a leaf without charset conversion, text normalization or truncation."""
+    if (
+        not _is_attachment(part)
+        or part.is_multipart()
+        or part.get_content_maintype() in {"multipart", "message"}
+    ):
+        raise ValueError("Expected a file attachment")
+    encodings = part.get_all("Content-Transfer-Encoding", [])
+    encoding = str(encodings[0]).lower().strip() if encodings else "binary"
+    if len(encodings) > 1 or encoding not in {
+        "7bit",
+        "8bit",
+        "binary",
+        "base64",
+        "quoted-printable",
+    }:
+        raise ValueError("Invalid transfer encoding")
+    # The email decoder silently accepts broken escapes and some invalid padding.
+    if encoding == "quoted-printable" and re.search(
+        r"=(?![0-9a-fA-F]{2}|\r?\n)", part.get_payload()
+    ):
+        raise ValueError("Malformed quoted-printable")
+    if encoding == "base64":
+        encoded = part.get_payload().encode("ascii").translate(None, b" \t\r\n")
+        if len(encoded) % 4 or encoded.count(b"=") > 2 or b"=" in encoded.rstrip(b"="):
+            raise ValueError("Malformed base64")
+    payload = part.get_payload(decode=True)
+    if (
+        not isinstance(payload, bytes)
+        or part.defects
+        or (encoding == "7bit" and not payload.isascii())
+    ):
+        raise ValueError("Invalid attachment payload")
+    mime = part.get_content_type()
+    token = r"[a-z0-9][a-z0-9!#$&^_.+-]{0,126}"
+    if (
+        not part.get("Content-Type")
+        or not re.fullmatch(f"{token}/{token}", mime)
+        or part["Content-Type"].defects
+    ):
+        mime = "application/octet-stream"
+    return DownloadedAttachment(_download_filename(part.get_filename()), mime, payload)

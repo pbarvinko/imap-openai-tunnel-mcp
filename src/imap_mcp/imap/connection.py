@@ -10,6 +10,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_TRANSPORT_ERRORS = (OSError, imaplib.IMAP4.abort)
 
 
 class ImapError(RuntimeError):
@@ -62,10 +63,24 @@ class ImapSettings:
         )
 
 
+@dataclass(slots=True)
+class _ConnectionState:
+    """Let operations that handle errors locally inform session cleanup."""
+
+    transport_failed: bool = False
+
+    def note_failure(self, exc: Exception) -> None:
+        if isinstance(exc, _TRANSPORT_ERRORS):
+            self.transport_failed = True
+
+
 @contextmanager
-def _connection(settings: ImapSettings) -> Iterator[imaplib.IMAP4_SSL]:
+def _connection(
+    settings: ImapSettings, *, state: _ConnectionState | None = None
+) -> Iterator[imaplib.IMAP4_SSL]:
     client = None
-    transport_failed = False
+    if state is None:
+        state = _ConnectionState()
     try:
         client = imaplib.IMAP4_SSL(
             settings.host,
@@ -83,8 +98,8 @@ def _connection(settings: ImapSettings) -> Iterator[imaplib.IMAP4_SSL]:
                 reason="authentication_failed",
             ) from None
         yield client
-    except OSError, imaplib.IMAP4.abort:
-        transport_failed = True
+    except _TRANSPORT_ERRORS:
+        state.transport_failed = True
         raise ImapError(
             "The IMAP connection failed or timed out.", reason="transport_error"
         ) from None
@@ -94,7 +109,7 @@ def _connection(settings: ImapSettings) -> Iterator[imaplib.IMAP4_SSL]:
         ) from None
     finally:
         if client is not None:
-            if not transport_failed:
+            if not state.transport_failed:
                 with suppress(OSError, imaplib.IMAP4.error):
                     client.logout()
             with suppress(OSError):

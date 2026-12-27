@@ -9,6 +9,7 @@ from .connection import (
     ImapSettings,
     InvalidToolArguments,
     _connection,
+    _ConnectionState,
 )
 from .mailboxes import _list_mailboxes, _mailbox_argument, _select
 from .protocol import _parse_uid, _validate_ids
@@ -96,7 +97,8 @@ def move_message(
     ):
         raise InvalidToolArguments("Choose a different destination mailbox.")
     requested = list(dict.fromkeys(uids))
-    with _connection(settings) as client:
+    state = _ConnectionState()
+    with _connection(settings, state=state) as client:
         if _select(client, source, readonly=False) != uid_validity:
             raise ImapError(
                 "The source UIDVALIDITY changed. Search again.",
@@ -136,8 +138,9 @@ def move_message(
         try:
             move_status, _ = client.uid("MOVE", uid_set, destination)
             validity, mapping = _move_mapping(client, pending)
-        except OSError, imaplib.IMAP4.error:
+        except (OSError, imaplib.IMAP4.error) as exc:
             # The server may have committed the move before the connection failed.
+            state.note_failure(exc)
             return MoveResult(
                 source_mailbox,
                 destination_mailbox,
@@ -155,9 +158,9 @@ def move_message(
             # Without COPYUID, require both tagged success and disappearance from the source.
             try:
                 retained = _source_uids(client, remaining)
-            except OSError, imaplib.IMAP4.error, ImapError:
+            except (OSError, imaplib.IMAP4.error, ImapError) as exc:
                 # The command may have completed, but verification was interrupted.
-                pass
+                state.note_failure(exc)
             else:
                 reason = "still_in_source" if move_status == "OK" else "move_rejected"
                 for uid in remaining:

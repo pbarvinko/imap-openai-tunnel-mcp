@@ -424,6 +424,7 @@ class ImapSearchTests(unittest.TestCase):
         self.assertEqual(result.destination_uid_validity, 57)
         self.assertEqual(result.moved_uids, [4, 5])
         self.assertEqual(result.failed_uids, [6])
+        self.client.logout.assert_called_once_with()
 
     def test_partial_move_checks_unmapped_source_messages(self):
         self.client.capability.return_value = "OK", [b"MOVE"]
@@ -455,6 +456,7 @@ class ImapSearchTests(unittest.TestCase):
         result = move_message(SETTINGS, "Saved", "Archive", 42, [1])
         self.assertEqual(result.uncertain_uids, [1])
         self.assertEqual(result.moved_uids, [])
+        self.client.logout.assert_called_once_with()
 
     def test_move_requires_native_support(self):
         self.client.capability.return_value = "OK", [b"IMAP4rev1 UIDPLUS"]
@@ -482,14 +484,96 @@ class ImapSearchTests(unittest.TestCase):
             },
         )
 
+    def test_move_transport_error_before_dispatch(self):
+        self.client.capability.return_value = "OK", [b"MOVE"]
+        self.client.uid.side_effect = TimeoutError()
+        with self.assertRaises(ImapError) as error:
+            move_message(SETTINGS, "Saved", "Archive", 42, [2])
+        self.assertEqual(error.exception.reason, "transport_error")
+        self.client.uid.assert_called_once_with("SEARCH", "UID", "2")
+        self.client.logout.assert_not_called()
+        self.client.shutdown.assert_called_once_with()
+
     def test_move_lost_response_is_uncertain(self):
         self.client.capability.return_value = "OK", [b"MOVE"]
         self.client.list.return_value = "OK", [b'() "/" Archive']
-        self.client.uid.side_effect = [("OK", [b"2"]), TimeoutError()]
-        result = move_message(SETTINGS, "Saved", "Archive", 42, [2, 3])
+        for failure in (TimeoutError(), imaplib.IMAP4.abort()):
+            with self.subTest(failure=failure):
+                self.client.reset_mock()
+                self.client.uid.side_effect = [("OK", [b"2"]), failure]
+                result = move_message(SETTINGS, "Saved", "Archive", 42, [2, 3])
+                self.assertEqual(result.uncertain_uids, [2])
+                self.assertEqual(result.failed_uids, [3])
+                self.assertEqual(result.failures[0].reason, "message_not_found")
+                self.assertEqual(
+                    [call.args for call in self.client.uid.call_args_list],
+                    [("SEARCH", "UID", "2,3"), ("MOVE", "2", '"Archive"')],
+                )
+                self.client.logout.assert_not_called()
+                self.client.shutdown.assert_called_once_with()
+
+    def test_move_protocol_error_logs_out(self):
+        self.client.capability.return_value = "OK", [b"MOVE"]
+        self.client.list.return_value = "OK", [b'() "/" Archive']
+        self.client.uid.side_effect = [("OK", [b"2"]), imaplib.IMAP4.error()]
+        result = move_message(SETTINGS, "Saved", "Archive", 42, [2])
+        self.assertEqual(result.uncertain_uids, [2])
+        self.assertEqual(self.client.uid.call_count, 2)
+        self.client.uid.assert_called_with("MOVE", "2", '"Archive"')
+        self.client.logout.assert_called_once_with()
+        self.client.shutdown.assert_called_once_with()
+
+    def test_move_verification_timeout_keeps_mapping(self):
+        self.client.capability.return_value = "OK", [b"MOVE"]
+        self.client.list.return_value = "OK", [b'() "/" Archive']
+        self.client.response.side_effect = [
+            ("UIDVALIDITY", [b"42"]),
+            ("COPYUID", [b"55 1 11"]),
+        ]
+        self.client.uid.side_effect = [
+            ("OK", [b"1 2"]),
+            ("NO", [b"partial"]),
+            TimeoutError(),
+        ]
+        result = move_message(SETTINGS, "Saved", "Archive", 42, [1, 2, 3])
+        self.assertEqual(result.moved_uids, [1])
+        self.assertEqual(result.destination_uid_validity, 55)
+        self.assertEqual(result.destination_uids, {"1": 11})
         self.assertEqual(result.uncertain_uids, [2])
         self.assertEqual(result.failed_uids, [3])
-        self.assertEqual(self.client.uid.call_count, 2)
+        self.assertEqual(
+            [call.args for call in self.client.uid.call_args_list],
+            [
+                ("SEARCH", "UID", "1,2,3"),
+                ("MOVE", "1,2", '"Archive"'),
+                ("SEARCH", "UID", "2"),
+            ],
+        )
+        self.client.logout.assert_not_called()
+        self.client.shutdown.assert_called_once_with()
+
+    def test_move_rejection_logs_out(self):
+        self.client.capability.return_value = "OK", [b"MOVE"]
+        self.client.list.return_value = "OK", [b'() "/" Archive']
+        self.client.response.side_effect = [
+            ("UIDVALIDITY", [b"42"]),
+            ("COPYUID", [None]),
+        ]
+        self.client.uid.side_effect = [
+            ("OK", [b"2"]),
+            ("NO", [b"denied"]),
+            ("OK", [b"2"]),
+        ]
+        result = move_message(SETTINGS, "Saved", "Archive", 42, [2])
+        self.assertEqual(result.failed_uids, [2])
+        self.assertEqual(result.failures[0].reason, "move_rejected")
+        self.assertEqual(result.uncertain_uids, [])
+        self.assertEqual(
+            [call.args[0] for call in self.client.uid.call_args_list],
+            ["SEARCH", "MOVE", "SEARCH"],
+        )
+        self.client.logout.assert_called_once_with()
+        self.client.shutdown.assert_called_once_with()
 
     def test_reject_invalid_or_stale_references(self):
         with self.assertRaises(InvalidToolArguments):

@@ -25,6 +25,8 @@ Start with the behavior a change could affect. The public imports in [imap/__ini
 
 **IMAP-005 — FETCH association.** Responses can include unsolicited flag updates. The UID can appear before a literal or in its trailer. Match requested UIDs explicitly and reject incomplete or unidentifiable literals. Sequence numbers and response order cannot identify the requested messages. Preserve the download distinction between `NIL` (missing) and an empty string or zero-byte literal (valid empty payload).
 
+For a [BODY section](https://www.rfc-editor.org/rfc/rfc9051.html#section-9), `imaplib` returns a quoted string inline. In a scripted session a five-byte file was reported missing when quoted and downloaded correctly as a literal. For the single section requested per FETCH, unescape quoted bytes once and find the UID outside the payload and flag list. Text such as `BODY[1] NIL` or `UID 9` can be part of the file. See `test_quoted_fetch_wire_format` and `test_quoted_fetch_search_preview`. Provider frequency is unknown.
+
 **IMAP-006 — Size and ordering.** A partial fetch exactly at the limit is ambiguous. Request one extra byte for bounded message and attachment reads to detect oversize data. Bulk reads accept up to ten UIDs at 5 MiB per message. Deduplicate in request order and report per-UID failures. A single read uses the same machinery with a 20 MiB limit. A bulk `too_large` result can still succeed individually.
 
 The 20 MiB encoded attachment section limit applies before transfer decoding. The 5 MiB download cap applies afterwards. Compare the correct units when diagnosing a rejection. See [delivery measurements](download-original-attachments.md#measured-limits-and-evidence).

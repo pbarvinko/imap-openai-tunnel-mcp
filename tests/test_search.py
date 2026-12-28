@@ -807,6 +807,109 @@ class ImapSearchTests(unittest.TestCase):
                 self.download_part(payload, headers)
             self.assertEqual(error.exception.reason, "invalid_attachment")
 
+    def check_fetch_attachment(self, data, expected, encoding=b"7bit"):
+        headers = (
+            b"Content-Type: text/plain\r\nContent-Disposition: attachment\r\n"
+            b"Content-Transfer-Encoding: " + encoding + b"\r\n\r\n"
+        )
+        mime = [(b"1 (UID 9 BODY[2.MIME]<0> {%d}" % len(headers), headers), b")"]
+        for reader in (get_attachment, download_attachment):
+            with self.subTest(reader=reader.__name__):
+                self.client.uid.side_effect = [("OK", data), ("OK", mime)]
+                result = reader(SETTINGS, "INBOX", 42, 9, "part:2")
+                if reader is get_attachment:
+                    self.assertEqual(result.status, "ok")
+                    self.assertEqual(result.content, expected.decode("ascii"))
+                else:
+                    self.assertEqual(result.payload, expected)
+
+    def test_quoted_fetch_attachment(self):
+        for response, expected in [
+            (b'1 (UID 9 BODY[2]<0> "hello")', b"hello"),
+            (b'1 (BODY[2]<0> "hello" UID 9)', b"hello"),
+            (b'1 (UID 9 BODY[2] "NIL")', b"NIL"),
+            (b'1 (UID 9 BODY[2] "keep BODY[1] NIL here")', b"keep BODY[1] NIL here"),
+            (b'1 (UID 9 BODY[2] "ends in {5}")', b"ends in {5}"),
+            (
+                rb'1 (BODY[2] "note UID 12 \"yes\" \\ end" UID 9)',
+                rb'note UID 12 "yes" \ end',
+            ),
+        ]:
+            with self.subTest(response=response):
+                self.check_fetch_attachment([response], expected)
+
+    def test_quoted_fetch_base64(self):
+        self.check_fetch_attachment(
+            [b'1 (UID 9 BODY[2]<0> "aGVsbG8=")'], b"hello", b"base64"
+        )
+
+    def test_quoted_fetch_uid_is_outside_flags_and_body(self):
+        for data in [
+            [b'1 (FLAGS (BODY[) UID 9 BODY[2] "hello")'],
+            [b'1 (FLAGS (UID 12) BODY[2] "hello" UID 9)'],
+            [(b"1 (FLAGS (UID 12) BODY[2] {5}", b"hello"), b" UID 9)"],
+        ]:
+            with self.subTest(data=data):
+                self.check_fetch_attachment(data, b"hello")
+
+        self.client.uid.side_effect = [
+            ("OK", [b'1 (FLAGS (UID 9) BODY[2] "note UID 9 here")'])
+        ]
+        with self.assertRaises(ImapError) as error:
+            download_attachment(SETTINGS, "INBOX", 42, 9, "part:2")
+        self.assertEqual(error.exception.reason, "invalid_response")
+
+    def test_quoted_fetch_ignores_other_uid(self):
+        self.check_fetch_attachment(
+            [
+                (b"1 (UID 9 BODY[2]<0> {5}", b"hello"),
+                b")",
+                b'2 (BODY[2]<0> "other UID 9 text" UID 10)',
+            ],
+            b"hello",
+        )
+
+    def test_quoted_fetch_search_preview(self):
+        headers = b"Subject: Note\r\n\r\n"
+        prefix = b"%d (UID %d BODY[HEADER.FIELDS (SUBJECT)]<0> {%d}"
+        self.client.uid.side_effect = [
+            ("OK", [b"9 10"]),
+            (
+                "OK",
+                [
+                    (prefix % (1, 9, len(headers)), headers),
+                    b")",
+                    (prefix % (2, 10, len(headers)), headers),
+                    b")",
+                ],
+            ),
+            (
+                "OK",
+                [
+                    b"1 (FLAGS (\\Seen))",
+                    b'1 (BODY[TEXT]<0> "hello" UID 9)',
+                    (b"2 (UID 10 BODY[TEXT]<0> {4096}", b" " * 4096),
+                    b")",
+                ],
+            ),
+            # Only UID 10 needs a longer preview. Ignore the unsolicited UID 12.
+            (
+                "OK",
+                [
+                    b'2 (BODY[TEXT]<4096> "other UID 9 text" UID 10)',
+                    b'3 (UID 12 BODY[TEXT]<4096> "unrequested")',
+                ],
+            ),
+        ]
+        result = search_mail(SETTINGS, SearchFilters())
+        self.client.uid.assert_called_with(
+            "FETCH", "10", "(UID BODY.PEEK[TEXT]<4096.28672>)"
+        )
+        self.assertEqual(
+            [(m.uid, m.snippet) for m in result.messages],
+            [(10, "other UID 9 text"), (9, "hello")],
+        )
+
     def test_download_missing_and_empty(self):
         for folder, part in [
             ("", "part:1"),
@@ -927,7 +1030,7 @@ class ImapSearchTests(unittest.TestCase):
         self.assertNotIn("private provider response", str(caught.exception))
         self.client.logout.assert_called_once()
 
-    def test_unicode_search_literal_wire_format(self):
+    def scripted_imap(self, replies):
         class ScriptedIMAP(imaplib.IMAP4):
             def open(self, *args):
                 self.sent = []
@@ -946,6 +1049,12 @@ class ImapSearchTests(unittest.TestCase):
             def send(self, data):
                 self.sent.append(data)
 
+            def read(self, size):
+                payload = next(self.replies)
+                if len(payload) != size:
+                    raise AssertionError("Unexpected literal size in scripted response")
+                return payload
+
             def readline(self):
                 return (
                     next(self.replies).replace(
@@ -954,6 +1063,37 @@ class ImapSearchTests(unittest.TestCase):
                     + b"\r\n"
                 )
 
+        return ScriptedIMAP()
+
+    def test_quoted_fetch_wire_format(self):
+        headers = b"Content-Disposition: attachment\r\n\r\n"
+        for body in [
+            [b"* 1 FETCH (BODY[2]<0> {9}", b"  hello  ", b" UID 9)"],
+            [b'* 1 FETCH (BODY[2]<0> "  hello  " UID 9)'],
+        ]:
+            client = self.scripted_imap(
+                [
+                    *body,
+                    b"{tag} OK fetched",
+                    b"* 1 FETCH (UID 9 BODY[2.MIME]<0> {%d}" % len(headers),
+                    headers,
+                    b")",
+                    b"{tag} OK fetched",
+                ]
+            )
+            with (
+                self.subTest(body=body),
+                patch(
+                    "imap_mcp.imap.retrieval._connection",
+                    return_value=nullcontext(client),
+                ),
+            ):
+                result = download_attachment(SETTINGS, "INBOX", 42, 9, "part:2")
+                self.assertEqual(result.payload, b"  hello  ")
+                self.assertIn(b'EXAMINE "INBOX"', client.sent[1])
+                self.assertIn(b"UID FETCH 9 (UID BODY.PEEK[2]<", client.sent[2])
+
+    def test_unicode_search_literal_wire_format(self):
         for filters, lines in [
             (
                 SearchFilters(subject="Замовлення відправлене", on=date(2026, 11, 24)),
@@ -983,7 +1123,7 @@ class ImapSearchTests(unittest.TestCase):
                     b"* SEARCH",
                     b"{tag} OK searched",
                 ]
-                client = ScriptedIMAP()
+                client = self.scripted_imap(replies)
                 with patch(
                     "imap_mcp.imap.search._connection", return_value=nullcontext(client)
                 ):

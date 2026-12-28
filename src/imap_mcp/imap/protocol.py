@@ -8,8 +8,11 @@ MAX_UID = 4_294_967_295
 
 
 _UID = re.compile(rb"(?:[ (])UID ([0-9]+)(?=[ )])", re.IGNORECASE)
-_EMPTY_BODY = re.compile(
-    rb'BODY\[[^\]]*\](?:<[0-9]+>)?\s+(""|NIL)(?=[ )])', re.IGNORECASE
+_FLAGS = re.compile(rb"(?<=[ (])FLAGS \([^)]*\)", re.IGNORECASE)
+_BODY_SECTION = re.compile(rb"(?<=[ (])BODY\[[^\[\]]*\](?:<[0-9]+>)? +", re.IGNORECASE)
+_BODY_VALUE = re.compile(
+    rb'(?:"(?P<quoted>(?:[^"\\\x00\r\n]|\\["\\])*+)"|NIL)(?=[ )])',
+    re.IGNORECASE,
 )
 
 
@@ -32,25 +35,30 @@ def _fetch_literals(
     requested_uids = set(requested)
     for entry in entries:
         if isinstance(entry, bytes):
-            if empty := _EMPTY_BODY.search(entry):
-                if not nil_is_empty and empty[1].upper() == b"NIL":
-                    continue
-                match = _UID.search(entry)
-                if match is None:
-                    raise ImapError(
-                        "The IMAP server returned a FETCH response without a message UID."
-                    )
-                uid = _parse_uid(match[1])
-                if uid in requested_uids:
-                    fetched[uid] = b""
+            # imaplib leaves quoted strings and NIL inline. Match only at the
+            # section's value, since the text itself can contain "BODY[1] NIL".
+            section = _BODY_SECTION.search(entry)
+            if section is None:
+                continue
+            value = _BODY_VALUE.match(entry, section.end())
+            if value is None:
+                continue
+            quoted = value["quoted"]
+            if quoted is None and not nil_is_empty:
+                continue
+            payload = re.sub(rb'\\(["\\])', rb"\1", quoted or b"")
+            prefix, trailer = entry[: section.start()], entry[value.end() :]
+        elif isinstance(entry, tuple):
+            prefix, payload = entry
+            trailer = next(entries, None)
+            if not isinstance(trailer, bytes):
+                raise ImapError(
+                    "The IMAP server returned an incomplete FETCH response."
+                )
+        else:
             continue
-        if not isinstance(entry, tuple):
-            continue
-        prefix, payload = entry
-        trailer = next(entries, None)
-        if not isinstance(trailer, bytes):
-            raise ImapError("The IMAP server returned an incomplete FETCH response.")
-        match = _UID.search(prefix + b" " + trailer)
+        # Neither the payload nor flag keywords can identify the message.
+        match = _UID.search(_FLAGS.sub(b"", prefix + b" " + trailer))
         if match is None:
             raise ImapError(
                 "The IMAP server returned a FETCH response without a message UID."

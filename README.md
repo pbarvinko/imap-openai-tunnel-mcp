@@ -176,11 +176,22 @@ The workflow repeats CI before publishing. It increments `VERSION`, pushes the c
 
 If the run fails, check whether the new Git tag exists on GitHub. If it does, start a **new run** on `main` with that tag in **resume** (for example, `v6`). This reuses a verified image and skips an existing GitHub Release. Older tags cannot replace a newer `:latest`. If no tag was pushed, fix the failure and start a new run with **resume** empty. Re-running an old job after `main` advances fails the commit check.
 
-The publishing job uses the built-in `GITHUB_TOKEN`. Repository rules must allow it to push the version commit to `main` and create tags. For an existing GHCR package, check **Package settings → Manage Actions access** and grant this repository **Write** access if needed. No personal token or mailbox secrets are required in Actions.
+From a terminal, run `gh workflow run release.yml --ref main` to start a release or append `-f resume=v6` to resume an existing tag.
+
+### Release authentication
+
+1. Install a private GitHub App on this repository only. Grant **Contents → Read and write** and leave other permissions at their defaults. No webhook is needed.
+2. In **Settings → Environments**, restrict the `release` environment to the branch `main`. Store the App client ID as the environment variable `RELEASE_APP_CLIENT_ID` and the complete PEM private key as the environment secret `RELEASE_APP_PRIVATE_KEY`.
+3. Give the App **Always allow** bypass on the pull request ruleset only. Keep force-push and deletion protection in a separate ruleset with no bypass.
+4. For an existing GHCR package, check **Package settings → Manage Actions access** and grant this repository **Write** access if needed.
+
+Only the publishing job uses the environment. Checkout authenticates Git with a short-lived App token so the release script can push the version commit and tag together. The built-in `GITHUB_TOKEN` handles GHCR and GitHub Releases.
 
 ### Local container publishing fallback
 
 Actions publishes to `ghcr.io/<owner>/<repository>` using the lowercase repository path. The source URL retains the original capitalization. Outside Actions, the script defaults to `pbarvinko/imap-openai-tunnel-mcp` on GitHub.com. To target a different package locally, set `GITHUB_REPOSITORY=owner/repository`. The destination must already have the previous release as `:latest` when `VERSION` is nonzero.
+
+Starting a new release locally requires Git credentials permitted to push directly to `main`. A PR-only administrator bypass is insufficient. Use the workflow command above with ordinary contributor credentials.
 
 Avoid running this command while an Actions release is pending or running. It publishes the container only. To add the GitHub Release afterward, use **resume** with the published tag in Actions.
 

@@ -54,5 +54,6 @@ Distinguish local fixtures, direct provider checks, temporary handlers and deplo
 ## Release automation
 
 - CI checks Python 3.14, Ruff, local fixtures and a single-platform Docker build. The manual Release workflow reuses CI and delegates integer version allocation, atomic Git pushes and GHCR publication to `scripts/build-and-push-image.sh`.
+- Only the publishing job uses the main-only `release` environment. Use the release App token for Git pushes and the built-in `GITHUB_TOKEN` for GHCR and GitHub Releases. Keep App credentials out of CI.
 - Keep `VERSION`, Git tag `vN` and image tag `:N` aligned. Preserve digest verification and historical retry protection. Follow the [release recovery instructions](README.md#publish-from-github-actions) after an interrupted push.
 - Check workflow edits with `actionlint`. Use isolated Git repositories and simulated registry commands for release tests. Running the real publishing script changes remote Git and GHCR state.

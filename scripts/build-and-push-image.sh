@@ -4,8 +4,9 @@ set -euo pipefail
 repo_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo_root"
 
-registry=ghcr.io/pbarvinko/imap-openai-tunnel-mcp
-source_url=https://github.com/pbarvinko/imap-openai-tunnel-mcp
+repository=${GITHUB_REPOSITORY:-pbarvinko/imap-openai-tunnel-mcp}
+registry="ghcr.io/${repository,,}"
+source_url="${GITHUB_SERVER_URL:-https://github.com}/$repository"
 release_branch=refs/heads/main
 version_pattern='^(0|[1-9][0-9]{0,17})$'
 image_format='{{.Manifest.Digest}} {{with .Manifest.Annotations}}{{index . "org.opencontainers.image.version"}} {{index . "org.opencontainers.image.revision"}}{{end}}'
@@ -98,6 +99,7 @@ if [[ -z $numbered ]]; then
     git archive "$revision" |
         docker buildx build --platform linux/amd64,linux/arm64 \
             --build-arg "VERSION=$version" --build-arg "REVISION=$revision" \
+            --build-arg "SOURCE_URL=$source_url" \
             --annotation "index:org.opencontainers.image.source=$source_url" \
             --annotation "index:org.opencontainers.image.version=$version" \
             --annotation "index:org.opencontainers.image.revision=$revision" \
@@ -120,6 +122,16 @@ while read -r _ ref; do
     fi
 done <<< "$remote_tags"
 [[ -n $newest_version ]] || fail "Cannot identify the newest release tag on origin."
+if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+    {
+        printf 'tag=%s\nimage=%s\ndigest=%s\n' "$tag" "$numbered_image" "$digest"
+        if [[ $newest_version == "$version" ]]; then
+            echo 'newest=true'
+        else
+            echo 'newest=false'
+        fi
+    } >> "$GITHUB_OUTPUT"
+fi
 if [[ $newest_version != "$version" ]]; then
     printf 'Published %s. Only the newest release can update :latest.\n' "$numbered_image"
     exit

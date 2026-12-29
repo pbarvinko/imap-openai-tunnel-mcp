@@ -1,14 +1,14 @@
 services:
   imap-mcp:
-    image: ghcr.io/pbarvinko/imap-openai-tunnel-mcp:${IMAP_MCP_IMAGE_TAG:-1}
+    image: ghcr.io/pbarvinko/imap-openai-tunnel-mcp:${IMAP_MCP_IMAGE_TAG:-latest}
     environment:
       IMAP_HOST: ${IMAP_HOST:?Set IMAP_HOST in the account env file}
       IMAP_USERNAME: ${IMAP_USERNAME:?Set IMAP_USERNAME in the account env file}
       IMAP_PASSWORD: ${IMAP_PASSWORD:?Set IMAP_PASSWORD in the account env file}
       IMAP_PORT: ${IMAP_PORT:-993}
       IMAP_TIMEOUT_SECONDS: ${IMAP_TIMEOUT_SECONDS:-10}
-      MCP_BIND_PORT:
-      MCP_LOG_LEVEL:
+      MCP_BIND_PORT: "${MCP_BIND_PORT:-8000}"
+      MCP_LOG_LEVEL: "${MCP_LOG_LEVEL:-WARNING}"
     healthcheck:
       test: ["CMD", "python", "-c", "import socket; from imap_mcp.config import get_bind_port; socket.create_connection(('127.0.0.1', get_bind_port()), timeout=1).close()"]
       interval: 5s
@@ -20,10 +20,15 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   tunnel-client:
-    image: ghcr.io/openai/tunnel-client:v0.0.22
+    image: ghcr.io/openai/tunnel-client:${TUNNEL_CLIENT_IMAGE_TAG:-latest}
     network_mode: service:imap-mcp
     depends_on:
       imap-mcp:
@@ -33,4 +38,12 @@ services:
       CONTROL_PLANE_API_KEY: ${CONTROL_PLANE_API_KEY:?Set CONTROL_PLANE_API_KEY in the account env file}
       CONTROL_PLANE_TUNNEL_ID: ${CONTROL_PLANE_TUNNEL_ID:?Set CONTROL_PLANE_TUNNEL_ID in the account env file}
       MCP_SERVER_URL: "http://127.0.0.1:${MCP_BIND_PORT:-8000}/mcp"
+      MCP_STARTUP_WAIT_TIMEOUT: "${MCP_STARTUP_WAIT_TIMEOUT:-120s}"
+      LOG_FORMAT: "struct-text"
+      LOG_LEVEL: "${TUNNEL_LOG_LEVEL:-warn}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped

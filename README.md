@@ -70,7 +70,7 @@ Fill in `.env.alex` with the account's IMAP credentials, tunnel ID, and runtime 
 
 ### 2. Start the containers
 
-For production, pull the numbered image from GitHub Container Registry. The default is release `1`. Production deployment requires that the first release has been published.
+Both services use the `latest` image tag by default. To pin either image before starting, uncomment its tag in the account env file and choose a published version.
 
 ```sh
 docker compose --env-file .env.alex -p imap-alex up -d
@@ -88,9 +88,13 @@ To run a second account, create a second env file (such as `.env.sam`) with its 
 
 ```sh
 docker compose --env-file .env.alex -p imap-alex ps
-docker compose --env-file .env.alex -p imap-alex logs -f imap-mcp
+docker compose --env-file .env.alex -p imap-alex logs --tail=50 imap-mcp tunnel-client
 docker compose --env-file .env.alex -p imap-alex exec tunnel-client tunnel-client doctor --explain
 ```
+
+Both services log warnings and errors by default, so a healthy startup can be quiet. Use `doctor --explain` to check the tunnel. To see startup messages, set `MCP_LOG_LEVEL=INFO` and `TUNNEL_LOG_LEVEL=info` in the account env file and run the same `up -d` command again.
+
+Compose waits for the server health check during startup. After a Docker daemon restart, the tunnel client may start first. It retries refused MCP connections for up to 120 seconds and proceeds as soon as initialization succeeds. If the wait expires, the process can stay running but unready. Once the server is healthy, run `docker compose --env-file .env.alex -p imap-alex restart tunnel-client`.
 
 ### 4. Connect to ChatGPT
 
@@ -102,6 +106,8 @@ Anyone who can invoke the plugin can search and read the mailbox configured for 
 
 ## Configuration
 
+These defaults apply to Compose. Leave optional overrides commented out to use them. If an existing env file sets `MCP_LOG_LEVEL=INFO`, remove that line to use the new warning threshold. A standalone Python server still defaults to `INFO`.
+
 | Variable | Required | Default | Description |
 | --- | --- | --- | --- |
 | `IMAP_HOST` | Yes | | IMAP server hostname (printable ASCII). |
@@ -110,16 +116,22 @@ Anyone who can invoke the plugin can search and read the mailbox configured for 
 | `IMAP_PORT` | No | `993` | Implicit TLS IMAP port (`1` to `65535`). |
 | `IMAP_TIMEOUT_SECONDS` | No | `10` | Per-operation socket timeout in seconds. |
 | `MCP_BIND_PORT` | No | `8000` | Loopback port used by `imap-mcp`, the health check, and `tunnel-client`. |
-| `MCP_LOG_LEVEL` | No | `INFO` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
+| `MCP_LOG_LEVEL` | No | `WARNING` | Python log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `CONTROL_PLANE_TUNNEL_ID` | Yes (Docker) | | OpenAI tunnel ID for `tunnel-client`. |
 | `CONTROL_PLANE_API_KEY` | Yes (Docker) | | Restricted OpenAI runtime key for `tunnel-client`. |
-| `IMAP_MCP_IMAGE_TAG` | No | `1` | Numbered server image tag for production Compose. |
+| `MCP_STARTUP_WAIT_TIMEOUT` | No | `120s` | Maximum wait for the MCP server during tunnel startup. |
+| `TUNNEL_LOG_LEVEL` | No | `warn` | Tunnel client verbosity (`debug`, `info`, `warn`). Compose passes this as `LOG_LEVEL` with the required `LOG_FORMAT=struct-text`. |
+| `IMAP_MCP_IMAGE_TAG` | No | `latest` | Server image tag, for example `5`. |
+| `TUNNEL_CLIENT_IMAGE_TAG` | No | `latest` | OpenAI tunnel client image tag, for example `v0.0.23`. |
+
+Docker rotates each container's `json-file` logs at 10 MiB and retains up to three files per container, including the active file. Rotation is independent of the application log levels.
 
 ## Upgrade or roll back a deployment
 
-Set `IMAP_MCP_IMAGE_TAG` to the desired published release number in the account env file and apply the configuration again. Use the same Compose project name so Compose replaces the existing deployment.
+Restarting existing containers does not fetch new images. To update both services, pull and apply the configured tags using the same project name. For a reproducible rollback, set both image tags to known working versions first. Leaving either tag unset selects `latest` for that service.
 
 ```sh
+docker compose --env-file .env.alex -p imap-alex pull
 docker compose --env-file .env.alex -p imap-alex up -d
 ```
 

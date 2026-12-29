@@ -5,16 +5,20 @@ import subprocess
 import sys
 import unicodedata
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email.message import EmailMessage
+from itertools import islice
 from pathlib import Path
 from typing import Literal
 
-from markdownify import markdownify
+from markdownify import MarkdownConverter
 
 from .convert import MAX_OUTPUT_BYTES
 
-MAX_BODY_CHARS = 20_000
+MAX_BODIES = 4
+MAX_BODY_CHARS = 30_000
+MAX_BODY_ATTEMPTS = 16
+MAX_SNIPPET_INPUT_CHARS = 20_000
 MAX_ATTACHMENTS = 100
 
 # Search and full reads need the same mailing-list signals at every stage.
@@ -115,7 +119,8 @@ def _markdown_snippet_parts(content: str) -> Iterator[str]:
             return ""
         return label
 
-    content = _WEB_LINK.sub(link_label, content)
+    # Adjacent HTML spans can each contain just one padding character.
+    content = _clean_html_padding(_WEB_LINK.sub(link_label, content))
     content = content.translate(
         str.maketrans({"\u200b": " ", "\ufeff": "", "\u00ad": "", "\u034f": ""})
     )
@@ -132,13 +137,13 @@ def _markdown_snippet_parts(content: str) -> Iterator[str]:
                 yield text
 
 
-def _snippet(body: EmailBody | None) -> str | None:
-    if not body:
-        return None
+def _snippet(body: EmailBody) -> str | None:
+    # Preserve the old per-candidate bound on Markdown and whitespace processing.
+    content = body.content[:MAX_SNIPPET_INPUT_CHARS]
     parts = (
-        _markdown_snippet_parts(body.content)
+        _markdown_snippet_parts(content)
         if body.content_format == "markdown"
-        else body.content.split()
+        else content.split()
     )
     return " ".join(parts)[:300] or None
 
@@ -162,7 +167,8 @@ def _decode_text(part: EmailMessage) -> str:
         if charset:
             try:
                 return payload.decode(charset).strip()
-            except LookupError, UnicodeError:
+            except LookupError, ValueError:
+                # ValueError covers UnicodeError and malformed charset names.
                 continue
     return ""
 
@@ -181,25 +187,111 @@ def noisy_plain_text(text: str) -> bool:
     return sum(marker in sample for marker in markers) >= 2
 
 
-def _extract_body(
-    part: EmailMessage,
-) -> tuple[str, Literal["text", "markdown"], str] | None:
+BodyLimitReason = Literal[
+    "aggregate_character_limit_exceeded",
+    "body_count_limit_exceeded",
+    "body_processing_limit_exceeded",
+]
+
+
+@dataclass(frozen=True)
+class MessageBodies:
+    bodies: list[EmailBody]
+    snippet: str | None
+    reasons: list[BodyLimitReason]
+
+
+# Match maximal runs in one pass. Count only invisible characters, never spaces.
+_INVISIBLE = "\u00ad\u034f\u200b\u200c\u200d\u2060\ufeff"
+_PADDING = re.compile(f"[{_INVISIBLE}][{_INVISIBLE} \t\u00a0]*")
+
+
+def _clean_html_padding(text: str) -> str:
+    def clean(match: re.Match[str]) -> str:
+        run = match.group()
+        if sum(c in _INVISIBLE for c in run) < 4:
+            return run
+        if match.start() and text[match.start() - 1].isspace():
+            return ""
+        return " "
+
+    return _PADDING.sub(clean, text)
+
+
+class _BodyConverter(MarkdownConverter):
+    def process_text(self, el, parent_tags=None):
+        # Clean decoded text nodes, leaving URLs and literal code alone.
+        text = super().process_text(el, parent_tags)
+        if parent_tags and parent_tags.intersection({"pre", "code"}):
+            return text
+        return _clean_html_padding(text)
+
+
+def is_plain_placeholder(text: str) -> bool:
+    return (
+        re.fullmatch(
+            r"\s*plain\s+text\s+version\s+not\s+available[.!?]*\s*", text, re.IGNORECASE
+        )
+        is not None
+    )
+
+
+def _select_snippet(bodies: list[EmailBody]) -> str | None:
+    html = fallback = None
+    for body in bodies:
+        preview = _snippet(body)
+        if not preview:
+            continue
+        if body.mime_type == "text/html":
+            html = html or preview
+        elif noisy_plain_text(body.content) or is_plain_placeholder(body.content):
+            fallback = fallback or preview
+        else:
+            return preview
+    return html or fallback
+
+
+@dataclass
+class _BodyBudget:
+    attempts: int = 0
+    exceeded: bool = False
+
+
+def _extract_body_candidates(
+    part: EmailMessage, budget: _BodyBudget
+) -> Iterator[EmailBody]:
     if _is_attachment(part):
-        return None
+        return
     content_type = part.get_content_type()
-    if content_type == "text/plain":
-        content = _decode_text(part)
-        return (content, "text", "text/plain") if content else None
-    if content_type == "text/html":
-        html = _decode_text(part)
-        if not html:
-            return None
-        content = markdownify(html, heading_style="ATX", strip=["img"]).strip()
-        return (content, "markdown", "text/html") if content else None
+    if content_type in {"text/plain", "text/html"}:
+        # Count even empty and malformed candidates, across all nested containers.
+        if budget.attempts >= MAX_BODY_ATTEMPTS:
+            budget.exceeded = True
+            return
+        budget.attempts += 1
+        try:
+            content = _decode_text(part)
+            if content and content_type == "text/html":
+                content = (
+                    _BodyConverter(heading_style="ATX", strip=["img"])
+                    .convert(content)
+                    .strip()
+                )
+        except ValueError, TypeError, RecursionError, LookupError:
+            # A damaged alternative must not discard a readable sibling.
+            return
+        if content:
+            yield EmailBody(
+                content,
+                "text" if content_type == "text/plain" else "markdown",
+                content_type,
+                False,
+            )
+        return
     if content_type == "multipart/related":
         children = list(part.iter_parts())
         if not children:
-            return None
+            return
         start = _normalize_content_id(part.get_param("start"))
         root = next(
             (
@@ -209,36 +301,56 @@ def _extract_body(
             ),
             children[0],
         )
-        return _extract_body(root)
-    if part.get_content_maintype() == "multipart":
-        plain = html = None
+        yield from _extract_body_candidates(root, budget)
+    elif content_type == "multipart/alternative":
         for child in part.iter_parts():
-            candidate = _extract_body(child)
-            if candidate is None:
-                continue
-            if candidate[2] == "text/plain":
-                if not noisy_plain_text(candidate[0]):
-                    return candidate
-                plain = plain or candidate
-            elif content_type != "multipart/alternative":
-                return candidate
-            else:
-                html = html or candidate
-        return html or plain
-    return None
+            yield from _extract_body_candidates(child, budget)
+            if budget.exceeded:
+                return
+    elif part.get_content_maintype() == "multipart":
+        # Keep alternatives together. A later sibling can be a footer.
+        fallback = None
+        for child in part.iter_parts():
+            group = list(
+                islice(_extract_body_candidates(child, budget), MAX_BODIES + 1)
+            )
+            if any(
+                b.mime_type == "text/html" or not noisy_plain_text(b.content)
+                for b in group
+            ):
+                yield from group
+                return
+            fallback = fallback or group
+            if budget.exceeded:
+                break
+        yield from fallback or []
 
 
-def message_body(message: EmailMessage) -> EmailBody | None:
-    extracted = _extract_body(message)
-    if extracted is None:
-        return None
-    content, content_format, mime_type = extracted
-    return EmailBody(
-        content[:MAX_BODY_CHARS],
-        content_format,
-        mime_type,
-        len(content) > MAX_BODY_CHARS,
-    )
+def message_bodies(message: EmailMessage) -> MessageBodies:
+    # One extra usable candidate distinguishes exact fit from overflow.
+    budget = _BodyBudget()
+    bodies = list(islice(_extract_body_candidates(message, budget), MAX_BODIES + 1))
+    reasons: list[BodyLimitReason] = []
+    if budget.exceeded:
+        reasons.append("body_processing_limit_exceeded")
+    if len(bodies) > MAX_BODIES:
+        bodies.pop()
+        reasons.append("body_count_limit_exceeded")
+    snippet = _select_snippet(bodies)
+    if sum(len(body.content) for body in bodies) > MAX_BODY_CHARS:
+        reasons.append("aggregate_character_limit_exceeded")
+        # Give short alternatives their full length and share the rest fairly.
+        remaining = MAX_BODY_CHARS
+        order = sorted(range(len(bodies)), key=lambda i: len(bodies[i].content))
+        for position, index in enumerate(order):
+            share = remaining // (len(order) - position)
+            body = bodies[index]
+            if len(body.content) > share:
+                bodies[index] = replace(
+                    body, content=body.content[:share], truncated=True
+                )
+            remaining -= len(bodies[index].content)
+    return MessageBodies(bodies, snippet, reasons)
 
 
 def attachment_parts(

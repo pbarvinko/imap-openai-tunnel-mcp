@@ -186,6 +186,8 @@ def create_server(
             "Search in the likely original language. Preserve names and exact phrases when unsure. "
             "For a message body or attachment metadata, use get_email_by_id for one result or bulk_get_emails_by_id "
             "for multiple results from one mailbox. Reuse the mailbox, uid_validity, and message UIDs from the search. "
+            "Check all bodies for complementary details. They represent one email, so count repeated items only once. "
+            "Check body_limit_reasons before assuming the message is complete. "
             "If UIDVALIDITY changed, search the mailbox again. "
             "Reuse the exact attachment_id from message metadata. Use get_attachment for reading or summarizing. "
             "For requests like 'give me the PDF', 'send me both files' or 'now give me the original', "
@@ -323,8 +325,9 @@ def create_server(
     async def get_email_by_id_tool(
         mailbox: SearchMailbox, uid_validity: SearchUidValidity, uid: MessageUid
     ) -> EmailResult:
-        """Retrieve the body, headers, and attachment metadata for one email up to 20 MiB identified by its mailbox,
-        UIDVALIDITY, and UID. Preserves unread status.
+        """Retrieve body alternatives, headers, and attachment metadata for one email up to 20 MiB identified by its mailbox,
+        UIDVALIDITY, and UID. Returns up to four plain-text or Markdown bodies sharing 30,000 characters.
+        Checks up to 16 candidate parts. bodies_truncated and body_limit_reasons report skipped or shortened content. Preserves unread status.
         """
         return await _execute_tool(
             semaphore, get_email_by_id, settings, mailbox, uid_validity, uid
@@ -344,7 +347,9 @@ def create_server(
         ],
     ) -> BulkEmailResult:
         """Retrieve bodies, headers, and attachment metadata for up to 10 emails (5 MiB each) from the same mailbox in
-        one call. Returns results in request order and reports failures by UID. Preserves unread status.
+        one call. Returns results in request order and reports failures by UID. Each email includes up to four plain-text
+        or Markdown bodies sharing 30,000 characters. Checks up to 16 candidate parts per email. bodies_truncated and body_limit_reasons
+        report skipped or shortened content. Preserves unread status.
         """
         return await _execute_tool(
             semaphore, bulk_get_emails_by_id, settings, mailbox, uid_validity, uids

@@ -18,13 +18,25 @@ For a text candidate, decode the MIME transfer encoding to bytes first. Try the 
 
 | Structure | Selection rule | Failure the rule prevents |
 | --- | --- | --- |
-| `multipart/alternative` | Prefer readable plain text. Retain the first useful HTML candidate if the plain part is noisy. Keep noisy plain text if it is the only content. | CSS masquerading as plain text can hide the actual message. |
+| `multipart/alternative` | Keep supported alternatives in MIME order. For snippets prefer readable plain text, then useful HTML, then noisy or placeholder plain text. | CSS masquerading as plain text can hide the actual message. |
 | `multipart/related` | Resolve `start` against child Content-ID values after trimming whitespace and angle brackets. Fall back to the first child. | A sibling resource can appear before the intended root. |
 | Other multipart containers, including `mixed` | Walk children in order. Return the first readable plain candidate or HTML candidate encountered. | A trailing plain footer can replace an earlier HTML message if all parts are ranked globally. |
+
+Two direct Yahoo IMAP checks found the same failure in different transactional templates. A nonempty plain alternative containing only “Plain text version not available” hid valid HTML. Both HTML parts also contained repeated zero-width non-joiners that consumed the preview. The local adapter now returns both alternatives. Search returned a prefix of each full snippet within the existing preview windows. This evidence covers one sender and does not establish a provider-specific rule or deployed connector behavior.
+
+Match the entire placeholder after case folding, whitespace normalization and optional terminal punctuation. A shorter HTML preview can still be useful. Keep genuine short replies and preserve the plain fallback when HTML is unavailable. See `test_placeholder_preview_and_both_reads` and `test_plain_preference_and_placeholder_fallback`.
+
+Collect at most four usable representations plus one overflow probe. Share 30,000 characters among the retained bodies, finishing shorter bodies first. A long representation can therefore return less than it did alone. Report omitted alternatives separately from shortened content. See `test_body_limits_share_budget_in_mime_order` and `test_nested_alternatives_exclude_files_and_footer`.
+
+During HTML conversion, remove runs of at least four invisible characters in a decoded text node, allowing spaces, tabs and nonbreaking spaces. Preserve code, link destinations and isolated joiners. A second pass on assembled Markdown previews catches padding spread across adjacent spans. Full bodies may retain those split runs to preserve code and link destinations. See `test_preview_padding_across_spans`. The threshold is a heuristic. See `test_padding_preserves_unicode_code_and_plain_text` and `test_padding_removed_before_body_limit`.
 
 The CSS heuristic counts distinct markers in lowercased text. Two or more of `font-family`, `font-size`, `line-height`, `background-color`, `color:`, `mso-` and `@media` flag noisy text. Repetition of one marker counts once. A technical email can legitimately discuss CSS. Keep tests for both useful HTML and readable plain alternatives when changing the threshold.
 
 [Regression tests](../tests/test_search.py) include `test_search_extends_noisy_preview_and_matches_full_read`, `test_multipart_alternative_prefers_plain_text`, `test_multipart_related_normalizes_content_id_angle_brackets` and `test_multipart_mixed_keeps_primary_html_over_trailing_plain_footer`.
+
+Synthetic messages exposed two additional failure cases. A malformed charset containing a null byte raised a decoding error after an earlier readable sibling. Try fallback encodings for invalid charset names and isolate candidate failures so other alternatives survive. See `test_invalid_charset_keeps_sibling_and_falls_back_to_utf8` and `test_failed_candidate_decode_keeps_valid_sibling`.
+
+Image-only HTML alternatives produced no Markdown, so the four-body cap alone allowed all 40 conversions in a synthetic probe. Count plain and HTML attempts across the whole MIME tree. Report `body_processing_limit_exceeded` only when the 16-attempt limit skips another candidate. A later usable body can be missed. See `test_processing_limit_counts_empty_nested_conversions`. The higher aggregate budget lets two 15,000-character alternatives fit while raising the maximum bulk body output to 300,000 characters. See `test_two_15000_character_bodies_fit`.
 
 ## Preview windows
 
@@ -32,11 +44,11 @@ The CSS heuristic counts distinct markers in lowercased text. Two or more of `fo
 
 1. Fetch up to 16 KiB of selected headers and the first 4 KiB of raw MIME body per result. Associate literals by UID.
 2. Recover missing MIME metadata for affected messages in one additional bounded header batch. Preserve the selected sender, subject and other summary fields.
-3. Parse the available bytes, select the body and generate the cleaned snippet. The same [body and snippet helpers](../src/imap_mcp/message.py) serve [single and bulk reads](../src/imap_mcp/imap/retrieval.py).
-4. If the first window contained exactly 4,096 bytes and the snippet is empty, shorter than 100 characters or CSS-heavy, request up to 28,672 more bytes starting at offset 4,096. Batch only those UIDs.
-5. Join the raw windows before parsing again. An encoding escape, character or MIME boundary can span the split. Replace the first summary only if the extended version yields a snippet.
+3. Parse the available bytes, generate cleaned previews and select one snippet. The same [body and snippet helpers](../src/imap_mcp/message.py) serve [single and bulk reads](../src/imap_mcp/imap/retrieval.py).
+4. If the first window contained exactly 4,096 bytes and the snippet is empty, shorter than 100 characters, a placeholder or CSS-heavy, request up to 28,672 more bytes starting at offset 4,096. Batch only those UIDs.
+5. Join the raw windows before parsing again. An encoding escape, character or MIME boundary can span the split. Replace the first summary only if the extended version yields a snippet. Never replace a useful snippet with a placeholder.
 
-The resulting 32 KiB maximum applies to raw preview body bytes. The display body has a separate 20,000-character limit and reports truncation. Snippets use up to 300 characters after cleanup. A 300-character snippet can still omit important details.
+The resulting 32 KiB maximum applies to raw preview body bytes. The display body collection has a separate 30,000-character limit and reports truncation. Snippet cleanup examines up to 20,000 characters per candidate and returns up to 300 characters. A 300-character snippet can still omit important details.
 
 A short first response does not trigger an extension. No usable body, an incomplete MIME structure, a long preamble, a failed preview fetch or a parsing exception can leave a null snippet. A preferred alternative can appear beyond the window. Require equality on fixtures where the same content is available. Fetch the full message before relying on details absent from the preview.
 

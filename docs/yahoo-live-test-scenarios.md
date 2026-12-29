@@ -41,9 +41,9 @@ Call `search_mail` with the discovered Sent folder and `limit: 5`. Verify the re
 
 ### 5. Verify MIME body selection and list headers
 
-Fetch a known multipart message with `get_email_by_id`. Verify the selected representation contains the expected readable text. For a fixture containing `List-Id`, `List-Unsubscribe`, and `Feedback-ID`, verify the corresponding entries in `bulk_headers` on individual retrieval. Record which headers search exposes separately.
+Fetch a known multipart message with `get_email_by_id`. Verify at least one entry in `bodies` contains the expected readable text. For a fixture containing `List-Id`, `List-Unsubscribe`, and `Feedback-ID`, verify the corresponding entries in `bulk_headers` on individual retrieval. Record which headers search exposes separately.
 
-For [body selection](mail-content-extraction.md#body-selection), compare a readable plain alternative with a second fixture containing CSS-heavy plain text and useful HTML. Expect plain text for the first and Markdown for the second. Include a mixed message whose primary HTML precedes a plain footer. Verify the footer does not displace the main body. Compare any available list headers across search, single and bulk reads.
+For [body selection](mail-content-extraction.md#body-selection), compare a readable plain alternative with a second fixture containing CSS-heavy plain text and useful HTML. Expect both alternatives in each read. Check that the first snippet comes from plain text and the second from HTML. Repeat with a placeholder and padded HTML. Verify the useful preview and check `body_limit_reasons` for any missing content. Include a mixed message whose primary HTML precedes a plain footer. Verify the footer does not displace the main body. Compare any available list headers across search, single and bulk reads.
 
 ### 6. Extract text from a PDF attachment
 

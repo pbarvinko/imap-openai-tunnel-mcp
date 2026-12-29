@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      resume:
+        description: Existing release tag to resume (e.g. v6). Leave empty for a new release.
+        type: string
+        required: false
+
+concurrency:
+  group: container-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check release request
+        env:
+          RESUME: ${{ inputs.resume }}
+        run: |
+          if [[ $GITHUB_REF != refs/heads/main ]]; then
+            echo "::error::Select main to release."
+            exit 1
+          fi
+          if [[ -n $RESUME && ! $RESUME =~ ^v[1-9][0-9]{0,17}$ ]]; then
+            echo "::error::Expected a release tag such as v6."
+            exit 1
+          fi
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Verify tested commit and configure Git
+        run: |
+          if [[ $(git rev-parse HEAD) != "$GITHUB_SHA" ]]; then
+            echo "::error::main has changed. Start a new run, specifying the tag if resuming."
+            exit 1
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish container
+        id: image
+        env:
+          RESUME: ${{ inputs.resume }}
+        run: |
+          args=()
+          if [[ -n $RESUME ]]; then
+            args=(--resume "$RESUME")
+          fi
+          scripts/build-and-push-image.sh "${args[@]}"
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.image.outputs.tag }}
+          IMAGE: ${{ steps.image.outputs.image }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+          NEWEST: ${{ steps.image.outputs.newest }}
+        run: |
+          if gh release view "$TAG" >/dev/null; then
+            echo "Release $TAG already exists."
+            exit 0
+          fi
+          notes=$(printf 'Container: `%s` (linux/amd64, linux/arm64)\n\nDigest: `%s`' "$IMAGE" "$DIGEST")
+          previous=v$(("${TAG#v}" - 1))
+          args=()
+          if git show-ref --verify --quiet "refs/tags/$previous"; then
+            args=(--notes-start-tag "$previous")
+          fi
+          gh release create "$TAG" --verify-tag --title "$TAG" --latest="$NEWEST" \
+            --generate-notes --notes "$notes" "${args[@]}"

@@ -50,3 +50,9 @@ Distinguish local fixtures, direct provider checks, temporary handlers and deplo
 
 - Run one IMAP account per server instance on a shared Docker loopback with zero host port mappings; do not bind `imap-mcp` to non-loopback interfaces.
 - Keep account env files (`.env.*` other than `.env.example`) out of version control and never run live IMAP or tunnel calls inside automated tests.
+
+## Release automation
+
+- CI checks Python 3.14, Ruff, local fixtures and a single-platform Docker build. The manual Release workflow reuses CI and delegates integer version allocation, atomic Git pushes and GHCR publication to `scripts/build-and-push-image.sh`.
+- Keep `VERSION`, Git tag `vN` and image tag `:N` aligned. Preserve digest verification and historical retry protection. Follow the [release recovery instructions](README.md#publish-from-github-actions) after an interrupted push.
+- Check workflow edits with `actionlint`. Use isolated Git repositories and simulated registry commands for release tests. Running the real publishing script changes remote Git and GHCR state.

@@ -2,7 +2,8 @@ FROM python:3.14-slim
 
 ARG VERSION=dev
 ARG REVISION=unknown
-LABEL org.opencontainers.image.source="https://github.com/pbarvinko/imap-openai-tunnel-mcp" \
+ARG SOURCE_URL=https://github.com/pbarvinko/imap-openai-tunnel-mcp
+LABEL org.opencontainers.image.source="${SOURCE_URL}" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
 

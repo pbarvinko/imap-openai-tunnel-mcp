@@ -8,7 +8,7 @@ import time
 import unittest
 from contextlib import nullcontext
 from datetime import date
-from email import policy
+from email import message_from_bytes, policy
 from email.message import EmailMessage
 from unittest.mock import patch
 
@@ -28,7 +28,7 @@ from imap_mcp.imap import (
     move_message,
     search_mail,
 )
-from imap_mcp.message import attachment_summaries, message_body
+from imap_mcp.message import attachment_summaries, message_bodies
 from imap_mcp.server import create_server
 
 SETTINGS = ImapSettings("imap.example.invalid", "test-user", "fixture-only")
@@ -103,6 +103,41 @@ class ImapSearchTests(unittest.TestCase):
         self.assertEqual(result.messages[0].sender, "a@example.com")
         self.client.logout.assert_called_once()
 
+    def test_placeholder_preview_and_both_reads(self):
+        for padding in ("", "&zwnj;&nbsp;" * 500):
+            with self.subTest(padded=bool(padding)):
+                msg = EmailMessage(policy=policy.SMTP)
+                msg.set_content("Plain text version not available")
+                msg.add_alternative(
+                    "<p>" + padding + "Test item: Hand cream</p>",
+                    subtype="html",
+                    cte="quoted-printable",
+                )
+                raw = msg.as_bytes()
+                headers, body = raw.split(b"\r\n\r\n", 1)
+                chunks = [headers, body[:4096]]
+                if padding:
+                    self.assertGreater(len(body), 4096)
+                    chunks.append(body[4096:])
+                self.client.uid.side_effect = [("OK", [b"1"])] + [
+                    ("OK", [(b"1 (UID 1 BODY[] {100}", data), b")"])
+                    for data in [*chunks, raw, raw]
+                ]
+                preview = search_mail(SETTINGS, SearchFilters()).messages[0]
+                email = get_email_by_id(SETTINGS, "INBOX", 42, 1).email
+                bulk = bulk_get_emails_by_id(SETTINGS, "INBOX", 42, [1])
+                self.assertEqual(bulk.emails, [email])
+                self.assertEqual(preview.snippet, "Test item: Hand cream")
+                self.assertEqual(email.snippet, preview.snippet)
+                self.assertEqual(
+                    [b.content for b in email.bodies],
+                    ["Plain text version not available", preview.snippet],
+                )
+                self.assertEqual(email.bodies[1].content_format, "markdown")
+                self.assertFalse(any(b.truncated for b in email.bodies))
+                self.assertFalse(email.bodies_truncated)
+                self.assertEqual(email.body_limit_reasons, [])
+
     def test_search_extends_noisy_preview_and_matches_full_read(self):
         message = EmailMessage(policy=policy.SMTP)
         message["Cc"] = "team@example.com"
@@ -139,7 +174,7 @@ class ImapSearchTests(unittest.TestCase):
         self.assertEqual(summary.snippet, "Your order **ships tomorrow**.")
         email = get_email_by_id(SETTINGS, "INBOX", 42, 1).email
         self.assertEqual(email.snippet, summary.snippet)
-        self.assertEqual(email.body.mime_type, "text/html")
+        self.assertEqual(email.bodies[1].mime_type, "text/html")
 
     def test_search_recovers_missing_multipart_boundaries_in_one_header_fetch(self):
         def response(parts):
@@ -237,8 +272,8 @@ class ImapSearchTests(unittest.TestCase):
         self.assertEqual(result.messages[-1].subject, "Selected")
         email = get_email_by_id(SETTINGS, "INBOX", 42, 1).email
         self.assertEqual(email.snippet, expected)
-        self.assertIn("https://example.org/click?ref=abcdef", email.body.content)
-        self.assertIn("MANAGE BOOKINGS", email.body.content)
+        self.assertIn("https://example.org/click?ref=abcdef", email.bodies[0].content)
+        self.assertIn("MANAGE BOOKINGS", email.bodies[0].content)
 
     def test_layout_tables_trigger_extended_preview_and_match_message_reads(self):
         message = EmailMessage(policy=policy.SMTP)
@@ -272,9 +307,9 @@ class ImapSearchTests(unittest.TestCase):
         self.assertEqual(email.snippet, summary.snippet)
         self.assertEqual(bulk.emails[0].snippet, summary.snippet)
         self.assertIn(
-            "[View In Browser](https://example.org/track)", email.body.content
+            "[View In Browser](https://example.org/track)", email.bodies[0].content
         )
-        self.assertIn("| --- |", email.body.content)
+        self.assertIn("| --- |", email.bodies[0].content)
 
     def test_preview_keeps_meaningful_cells_links_and_plain_text(self):
         for subtype, content, expected in [
@@ -1272,8 +1307,10 @@ class ImapSearchTests(unittest.TestCase):
             "FETCH", "12", "(UID BODY.PEEK[]<0.20971521>)"
         )
         self.assertEqual(result.email.subject, "Faktúra")
-        self.assertEqual(result.email.body.content, "# Invoice\n\nPayment received")
-        self.assertEqual(result.email.body.content_format, "markdown")
+        self.assertEqual(
+            result.email.bodies[0].content, "# Invoice\n\nPayment received"
+        )
+        self.assertEqual(result.email.bodies[0].content_format, "markdown")
         (attachment,) = result.email.attachments
         self.assertEqual(
             (attachment.attachment_id, attachment.filename, attachment.size),
@@ -1299,7 +1336,7 @@ class ImapSearchTests(unittest.TestCase):
             result = bulk_get_emails_by_id(SETTINGS, "Archive", 42, [5, 4, 2, 3, 5])
 
         self.assertEqual([email.uid for email in result.emails], [5, 2])
-        self.assertEqual(result.emails[0].body.content, "Your order shipped.")
+        self.assertEqual(result.emails[0].bodies[0].content, "Your order shipped.")
         self.assertEqual(
             [(failure.uid, failure.reason) for failure in result.failures],
             [
@@ -1384,6 +1421,17 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                         tool["inputSchema"]["required"],
                         tool["inputSchema"]["properties"],
                     )
+                if tool["name"] in {"get_email_by_id", "bulk_get_emails_by_id"}:
+                    schema = json.dumps(tool["outputSchema"])
+                    for field in (
+                        "bodies",
+                        "bodies_truncated",
+                        "body_limit_reasons",
+                        "aggregate_character_limit_exceeded",
+                        "body_count_limit_exceeded",
+                        "body_processing_limit_exceeded",
+                    ):
+                        self.assertIn(field, schema)
                 if tool["name"] == "download_attachment":
                     self.assertNotIn("outputSchema", tool)
                 else:
@@ -1474,7 +1522,7 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                     },
                 )
                 self.assertEqual(
-                    single["structuredContent"]["email"]["body"]["content"],
+                    single["structuredContent"]["email"]["bodies"][0]["content"],
                     "Your order shipped.",
                 )
                 bulk = await rpc(
@@ -1492,6 +1540,32 @@ class McpHttpTests(unittest.IsolatedAsyncioTestCase):
                     bulk["structuredContent"]["failures"],
                     [{"uid": 8, "reason": "not_found"}],
                 )
+                complete = single["structuredContent"]["email"]
+                self.assertNotIn("body", complete)
+                self.assertFalse(complete["bodies_truncated"])
+                self.assertEqual(complete["body_limit_reasons"], [])
+                oversized = EmailMessage(policy=policy.SMTP)
+                for _ in range(5):
+                    oversized.add_alternative("a" * 8000, subtype="plain")
+                raw = oversized.as_bytes()
+                mailbox.uid.return_value = (
+                    "OK",
+                    [(b"1 (UID 7 BODY[]<0> {%d}" % len(raw), raw), b")"],
+                )
+                limited = await rpc(
+                    "tools/call",
+                    {"name": "get_email_by_id", "arguments": {**args, "uid": 7}},
+                )
+                email = limited["structuredContent"]["email"]
+                self.assertTrue(email["bodies_truncated"])
+                self.assertCountEqual(
+                    email["body_limit_reasons"],
+                    ["aggregate_character_limit_exceeded", "body_count_limit_exceeded"],
+                )
+                self.assertEqual(
+                    [len(body["content"]) for body in email["bodies"]], [7500] * 4
+                )
+                self.assertTrue(all(body["truncated"] for body in email["bodies"]))
                 headers = (
                     b"Content-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n"
                     b"Content-Disposition: attachment; filename=private.pdf\r\n\r\n"
@@ -1807,6 +1881,151 @@ class ConfigTests(unittest.TestCase):
 
 
 class MessageParsingTests(unittest.TestCase):
+    def test_plain_preference_and_placeholder_fallback(self):
+        for plain in (
+            "Approved.",
+            "Discuss plain text version not available",
+            "PLAIN TEXT version not available.",
+        ):
+            msg = EmailMessage()
+            msg.set_content(plain)
+            self.assertEqual(message_bodies(msg).snippet, plain)
+            msg.add_alternative("<p>Delivery details</p>", subtype="html")
+            result = message_bodies(msg)
+            self.assertEqual(
+                result.snippet,
+                "Delivery details" if plain.startswith("PLAIN") else plain,
+            )
+            self.assertEqual(result.bodies[0].content, plain)
+
+    def test_invalid_charset_keeps_sibling_and_falls_back_to_utf8(self):
+        for first in (True, False):
+            msg = EmailMessage(policy=policy.SMTP)
+            msg.add_alternative("Approved", subtype="plain")
+            msg.add_alternative("<p>Details</p>", subtype="html")
+            raw = msg.as_bytes().replace(
+                b'text/html; charset="utf-8"', b'text/html; charset="bad\x00name"', 1
+            )
+            self.assertIn(b"bad\x00name", raw)
+            parsed = message_from_bytes(raw, policy=policy.default)
+            if not first:
+                parsed.get_payload().reverse()
+            result = message_bodies(parsed)
+            self.assertEqual(result.snippet, "Approved")
+            self.assertCountEqual(
+                [b.content for b in result.bodies], ["Approved", "Details"]
+            )
+
+    def test_failed_candidate_decode_keeps_valid_sibling(self):
+        msg = EmailMessage()
+        msg.add_alternative("first", subtype="plain")
+        msg.add_alternative("second", subtype="plain")
+        for values in ([ValueError(), "second"], ["first", ValueError()]):
+            with patch("imap_mcp.message._decode_text", side_effect=values):
+                result = message_bodies(msg)
+                self.assertEqual(len(result.bodies), 1)
+                self.assertEqual(
+                    result.snippet, next(v for v in values if isinstance(v, str))
+                )
+
+    def test_processing_limit_counts_empty_nested_conversions(self):
+        for count in (15, 39):
+            msg = EmailMessage()
+            msg.set_content("Keep me")
+            msg.make_alternative()
+            nested = EmailMessage()
+            for _ in range(count):
+                nested.add_alternative("<img src='x'>", subtype="html")
+            msg.attach(nested)
+            with patch(
+                "imap_mcp.message._BodyConverter.convert", return_value=""
+            ) as convert:
+                result = message_bodies(msg)
+            self.assertEqual(convert.call_count, 15)
+            self.assertEqual(result.snippet, "Keep me")
+            self.assertEqual(
+                result.reasons,
+                [] if count == 15 else ["body_processing_limit_exceeded"],
+            )
+
+    def test_preview_padding_across_spans(self):
+        msg = EmailMessage()
+        msg.set_content(
+            "<p>" + "<span>&zwnj; </span>" * 200 + "Useful text 👩‍💻</p>",
+            subtype="html",
+        )
+        self.assertEqual(message_bodies(msg).snippet, "Useful text 👩‍💻")
+
+    def test_two_15000_character_bodies_fit(self):
+        msg = EmailMessage()
+        msg.set_content("x" * 15000)
+        msg.add_alternative("y" * 15000, subtype="html")
+        result = message_bodies(msg)
+        self.assertEqual(result.reasons, [])
+        self.assertEqual([len(body.content) for body in result.bodies], [15000, 15000])
+
+    def test_padding_preserves_unicode_code_and_plain_text(self):
+        pad = "\u200c\xa0\u2060\u200d\u200b"
+        literal = "می\u200cروم 👩‍💻 👨‍👩‍👧‍👦 co\u00adoperate"
+        msg = EmailMessage()
+        msg.set_content("a" + pad + "b")
+        msg.add_alternative(
+            f"<p>One{pad}two</p><p>{literal}</p><code>{pad}</code>", subtype="html"
+        )
+        plain, html = message_bodies(msg).bodies
+        self.assertEqual(plain.content, "a" + pad + "b")
+        self.assertIn("One two\n\n" + literal, html.content)
+        self.assertIn("`" + pad + "`", html.content)
+
+    def test_padding_removed_before_body_limit(self):
+        msg = EmailMessage()
+        msg.set_content("<p>" + ("&#8204; " * 12000) + "Product</p>", subtype="html")
+        result = message_bodies(msg)
+        self.assertEqual(result.bodies[0].content, "Product")
+        self.assertEqual(result.reasons, [])
+        msg.set_content("<p>&zwnj;&zwnj;&zwnj;&zwnj;</p>", subtype="html")
+        self.assertEqual(message_bodies(msg).bodies, [])
+
+    def test_body_limits_share_budget_in_mime_order(self):
+        for sizes, expected, reasons in [
+            ([8, 2], [8, 2], []),
+            ([12, 2], [8, 2], ["aggregate_character_limit_exceeded"]),
+            ([9, 9], [5, 5], ["aggregate_character_limit_exceeded"]),
+            ([1] * 5, [1] * 4, ["body_count_limit_exceeded"]),
+            (
+                [9, 1, 1, 9, 9],
+                [4, 1, 1, 4],
+                ["body_count_limit_exceeded", "aggregate_character_limit_exceeded"],
+            ),
+        ]:
+            with (
+                self.subTest(sizes=sizes),
+                patch("imap_mcp.message.MAX_BODY_CHARS", 10),
+            ):
+                msg = EmailMessage()
+                for size in sizes:
+                    msg.add_alternative("x" * size, subtype="plain")
+                result = message_bodies(msg)
+                self.assertEqual([len(b.content) for b in result.bodies], expected)
+                self.assertEqual(
+                    [b.truncated for b in result.bodies],
+                    [n > m for n, m in zip(sizes, expected)],
+                )
+                self.assertEqual(result.reasons, reasons)
+
+    def test_nested_alternatives_exclude_files_and_footer(self):
+        msg = EmailMessage()
+        msg.set_content("Plain")
+        msg.add_alternative("<p>HTML</p>", subtype="html")
+        msg.get_payload(1).add_related(b"image", maintype="image", subtype="png")
+        msg.add_attachment("File", filename="file.txt")
+        footer = EmailMessage()
+        footer.set_content("Footer")
+        msg.attach(footer)
+        self.assertEqual(
+            [b.content for b in message_bodies(msg).bodies], ["Plain", "HTML"]
+        )
+
     def test_multipart_related_normalizes_content_id_angle_brackets(self):
         message = EmailMessage()
         message.make_related()
@@ -1820,7 +2039,7 @@ class MessageParsingTests(unittest.TestCase):
         message.attach(image)
         message.attach(html)
 
-        body = message_body(message)
+        body = message_bodies(message).bodies[0]
         self.assertIsNotNone(body)
         self.assertEqual(body.content, "Primary body")
         self.assertEqual(body.content_format, "markdown")
@@ -1835,7 +2054,7 @@ class MessageParsingTests(unittest.TestCase):
         message.attach(html)
         message.attach(footer)
 
-        body = message_body(message)
+        body = message_bodies(message).bodies[0]
         self.assertIsNotNone(body)
         self.assertEqual(body.content, "Main newsletter content")
         self.assertEqual(body.content_format, "markdown")
@@ -1845,7 +2064,7 @@ class MessageParsingTests(unittest.TestCase):
         message.set_content("Plain version")
         message.add_alternative("<p>HTML version</p>", subtype="html")
 
-        body = message_body(message)
+        body = message_bodies(message).bodies[0]
         self.assertIsNotNone(body)
         self.assertEqual(body.content, "Plain version")
         self.assertEqual(body.content_format, "text")
@@ -1865,7 +2084,7 @@ class MessageParsingTests(unittest.TestCase):
             patch("imap_mcp.message.MAX_BODY_CHARS", 10),
             patch("imap_mcp.message.MAX_ATTACHMENTS", 2),
         ):
-            body = message_body(message)
+            body = message_bodies(message).bodies[0]
             attachments, truncated = attachment_summaries(message)
 
         self.assertIsNotNone(body)

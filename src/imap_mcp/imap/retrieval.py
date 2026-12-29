@@ -10,15 +10,15 @@ from typing import Literal
 from ..message import (
     AttachmentResult,
     AttachmentSummary,
+    BodyLimitReason,
     DownloadedAttachment,
     EmailBody,
     MessageSummary,
-    _snippet,
     _summary_headers,
     attachment_content,
     attachment_parts,
     attachment_summaries,
-    message_body,
+    message_bodies,
     original_attachment,
 )
 from .connection import ImapError, ImapSettings, InvalidToolArguments, _connection
@@ -32,7 +32,9 @@ MAX_EMAIL_BYTES = 5 * 1024 * 1024
 
 @dataclass(frozen=True)
 class EmailDetails(MessageSummary):
-    body: EmailBody | None
+    bodies: list[EmailBody]
+    bodies_truncated: bool
+    body_limit_reasons: list[BodyLimitReason]
     attachments: list[AttachmentSummary]
     attachments_truncated: bool
 
@@ -107,13 +109,15 @@ def _read_messages(
         try:
             message = parser.parsebytes(raw)
             attachments, attachments_truncated = attachment_summaries(message)
-            body = message_body(message)
+            display = message_bodies(message)
             emails.append(
                 EmailDetails(
                     uid,
                     *_summary_headers(message),
-                    _snippet(body),
-                    body,
+                    display.snippet,
+                    display.bodies,
+                    bool(display.reasons),
+                    display.reasons,
                     attachments,
                     attachments_truncated,
                 )

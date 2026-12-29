@@ -24,7 +24,7 @@ Both containers share a single loopback network namespace (`network_mode: servic
 - **IMAP over verified TLS** uses certificate-verified `IMAP4_SSL`. Reads use `EXAMINE` and `BODY.PEEK` to preserve unread status. Only `move_message` opens a writable source and may create a destination.
 - **Scoped message references:** Reading a message requires the `mailbox`, `uid_validity`, and `uid` returned by search. If `UIDVALIDITY` changes, the server aborts before fetching so stale UIDs cannot read the wrong message.
 - **Input validation and prompt-injection mitigations:** Search filters and mailbox names reject control characters and escape IMAP quoted strings. HTML-to-Markdown conversion strips `<img>` tags to prevent tracking-pixel or markdown-image exfiltration, and MCP server instructions mark mailbox names and email content as untrusted data.
-- **Bounded resource usage:** Code enforces limits on query length (512 characters), search page size (1 to 100), bulk reads (up to 10 UIDs), message size (5 MiB per bulk item, 20 MiB for single reads), body length (20,000 characters), attachment metadata (100 entries), and concurrent IMAP operations (4).
+- **Bounded resource usage:** Code enforces limits on query length (512 characters), search page size (1 to 100), bulk reads (up to 10 UIDs), message size (5 MiB per bulk item, 20 MiB for single reads), body alternatives (4 sharing 30,000 characters per message), attachment metadata (100 entries), and concurrent IMAP operations (4).
 - **Redacted operational logs:** Credentials stay in runtime environment variables and are excluded from object `repr` and logs. Structured JSON logs on stderr record only trace IDs, timings, counts, and failure codes, omitting credentials, mailbox names, search terms, UIDs, email content, and raw exception text.
 
 ## Available tools
@@ -33,11 +33,19 @@ Both containers share a single loopback network namespace (`network_mode: servic
 | --- | --- |
 | `list_mailboxes` | Lists selectable folders returned by IMAP `LIST`. |
 | `search_mail` | Searches one mailbox (default `INBOX`) by sender, recipient, subject, body/header text, flags (`UNSEEN`, `SEEN`, `ANSWERED`, `UNANSWERED`, `FLAGGED`, `UNFLAGGED`), or internal date (`since`, `before`, `on`). Returns up to 100 matching message headers, `uid_validity`, and UIDs. |
-| `get_email_by_id` | Reads headers, a plain-text or Markdown body, and attachment metadata for one message. |
+| `get_email_by_id` | Reads headers, plain-text and Markdown alternatives, and attachment metadata for one message. |
 | `bulk_get_emails_by_id` | Reads up to 10 messages from one mailbox in request order and reports per-UID failures (`not_found`, `too_large`, `invalid_message`). |
 | `get_attachment` | Reads an attachment using explicit `mailbox`, `uid_validity`, `uid` and `attachment_id` (for example `part:2`). |
 | `download_attachment` | Returns one original file up to 5 MiB using the same four required identifiers as `get_attachment`. |
 | `move_message` | Moves 1–100 `uids` using explicit `source_mailbox`, source `uid_validity` and `destination_mailbox`. Creates a missing destination. |
+
+**Response schema change.** In both single and bulk reads, `bodies` replaces `body`. Each entry has `content`, `content_format`, `mime_type` and `truncated`. Alternatives appear in MIME order and may repeat or complement each other. An empty array means no usable body. HTML conversion removes repeated invisible padding. Snippets favor genuine plain text and fall back to HTML for CSS-heavy text or the known plain-text placeholder.
+
+A read can succeed with `bodies_truncated: true`. Inspect `body_limit_reasons` for one or more codes. Complete results have an empty list.
+
+- `body_processing_limit_exceeded` means a further plain-text or HTML candidate went unexamined after 16 attempts, including empty or malformed parts. Its usefulness is unknown.
+- `body_count_limit_exceeded` means additional alternatives were omitted after the first four.
+- `aggregate_character_limit_exceeded` means the retained alternatives exceeded 30,000 characters combined. Shorter entries use only what they need and longer entries share the remaining characters. Each shortened entry has `truncated: true`.
 
 Search and message reads include `cc`, `in_reply_to`, `references`, `bcc`, `delivered_to`, a preview of up to 300 characters and optional `bulk_headers` containing available `list_id`, `list_unsubscribe`, `precedence`, `auto_submitted` and `feedback_id` values. HTML previews keep link labels and table values while omitting web link destinations, layout separators and common standalone newsletter controls before truncation. Full bodies retain their Markdown formatting. Search previews start with 4 KiB of the MIME body and expand to 32 KiB for missing, short or CSS-heavy previews. Previews can still be incomplete. Read the full message before relying on details absent from the preview. Search fetches up to 16 KiB of selected headers per message. If those fields omit a multipart boundary or a text message’s transfer encoding, one batched read checks the first 16 KiB of each affected message’s headers before parsing previews.
 

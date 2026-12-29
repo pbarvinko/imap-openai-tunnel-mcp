@@ -10,9 +10,9 @@ from typing import Literal, get_args
 from ..message import (
     _BULK_HEADERS,
     MessageSummary,
-    _snippet,
     _summary_headers,
-    message_body,
+    is_plain_placeholder,
+    message_bodies,
     noisy_plain_text,
 )
 from .connection import (
@@ -197,7 +197,7 @@ def _search_summary(
             message = BytesParser(policy=policy.default).parsebytes(
                 mime_headers.rstrip(b"\r\n") + b"\r\n\r\n" + preview
             )
-            snippet = _snippet(message_body(message))
+            snippet = message_bodies(message).snippet
         except ValueError, IndexError, TypeError, KeyError, RecursionError:
             pass
     return MessageSummary(uid, *headers, snippet)
@@ -328,6 +328,7 @@ def search_mail(
                     not item.snippet
                     or len(item.snippet) < 100
                     or noisy_plain_text(item.snippet)
+                    or is_plain_placeholder(item.snippet)
                 )
             ]
             if retry:
@@ -341,7 +342,10 @@ def search_mail(
                         extended = _search_summary(
                             uid, fetched[uid], mime_headers[uid], previews[uid] + tail
                         )
-                        if extended.snippet:
+                        if extended.snippet and (
+                            not is_plain_placeholder(extended.snippet)
+                            or not summaries[uid].snippet
+                        ):
                             summaries[uid] = extended
             messages = [summaries[uid] for uid in selected if uid in summaries]
         return SearchResult(mailbox, uid_validity, len(matches), messages)
